@@ -564,7 +564,7 @@ onUnmounted(() => {
             选择了 {{ Object.keys(local.files).length }} 个文本文件，跳过
             {{ local.skipped }} 个文件。
           </p>
-          <p>只导入文本快照，最多 8 MB。请先移除密钥等敏感内容。修改仅保存在任务副本中。</p>
+          <p>只导入文本快照。请先移除密钥等敏感内容。修改仅保存在任务副本中。</p>
           <button
             class="primary block"
             :disabled="loading || (!source && !local)"

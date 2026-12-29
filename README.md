@@ -24,7 +24,7 @@
 
 ## 工作区和执行边界
 
-- 在「我的仓库」中导入本地文件夹，或指定 GitHub / Gitee 公开 HTTPS 仓库与分支。仅处理 UTF-8 文本，最多 1500 个文件、总计 8 MB、单文件 300 KB。过滤部分凭据文件、二进制和依赖目录。远程拉取在本地临时目录完成，体积限制在浅克隆之后检查。
+- 在「我的仓库」中导入本地文件夹，或指定 GitHub / Gitee 公开 HTTPS 仓库与分支。仅处理 UTF-8 文本，应用不限制文件数量、仓库总大小或单个文件大小。过滤部分凭据文件、二进制和依赖目录。远程拉取在本地临时目录完成。导入时会在内存中构建完整快照，大型仓库会占用更多内存和磁盘空间。
 - 每个新任务从导入快照开始。输入「同步仓库」可在没有变更的远程任务中获取新快照。「查看工作区」直接列出文件。其他请求按关键词路由为分析、问答、规划、编码或审查。
 - 规划可以读取、列举和搜索文件。批准当前版本才开放精确替换和新建文件。审批是任务级授权，仍需审阅最终差异。审查使用独立上下文和只读工具，结构化问题必须引用有效代码行，已有变更时仅接受新增或修改行。
 - 不提供任意 Shell，不向原目录写入，不会自动推送或创建 PR。下载补丁后在对应的原始版本目录中先用 `git apply --check /path/to/lite.patch` 检查，确认后可用 `git apply /path/to/lite.patch` 应用。
@@ -42,9 +42,17 @@ npm run build --prefix frontend
 
 | 文件 | 职责 |
 | --- | --- |
-| backend/main.py | 任务状态、版本审批、取消、SSE 与 HTTP 路由 |
-| backend/agent.py | 意图路由与离线示例 |
-| backend/engine.py | 模型适配、上下文裁剪、工具权限、审查和预算 |
+| backend/main.py | HTTP 路由、请求校验和应用初始化 |
+| backend/agent/runtime.py | 任务调度、版本审批、取消、验证和快照保存 |
+| backend/agent/loop.py | 调用模型、执行工具、回传结果并判断何时结束 |
+| backend/agent/context.py、overview.py | 对话历史、仓库索引、读取去重和内容裁剪 |
+| backend/agent/budget.py | 任务累计用量、每轮输出上限和分析总结预留 |
+| backend/agent/prompt.py、intent.py | 系统提示词和任务意图识别 |
+| backend/agent/events.py、offline.py | SSE 事件回放与离线示例 |
+| backend/models/base.py | 模型接口与兼容 Chat Completions 的客户端 |
+| backend/models/config.py、deepseek.py | 配置读取、DeepSeek 密钥验证与保存 |
+| backend/tools/registry.py | 按任务类型和审批状态注册工具并校验调用权限 |
+| backend/tools/filesystem.py、search.py、review.py | 文件读写、代码检索和审查问题记录 |
 | backend/store.py | SQLite 快照和可按事件序号回放的记录 |
 | backend/workspace.py | 导入、路径检查和 Git 补丁 |
 | backend/verify.py | 隔离运行单元测试 |

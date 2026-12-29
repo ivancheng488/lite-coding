@@ -49,11 +49,6 @@ def patch(base, files):
     return "".join(result)
 
 
-MAX_FILES = 1500
-MAX_BYTES = 8_000_000
-MAX_FILE = 300_000
-
-
 def allowed(path):
     if not 0 < len(path) < 240 or re.search(r"[\\:\x00-\x1f\x7f]", path):
         return False
@@ -82,18 +77,13 @@ def allowed(path):
 
 
 def validate(files):
-    if not 0 < len(files) <= MAX_FILES:
-        raise ValueError("仓库需要包含 1 到 1500 个文本文件")
-    size = 0
+    if not files:
+        raise ValueError("仓库需要至少包含一个文本文件")
     seen = set()
     for path, data in files.items():
-        length = len(data.encode())
-        if not allowed(path) or path.casefold() in seen or length > MAX_FILE or "\0" in data:
+        if not allowed(path) or path.casefold() in seen or "\0" in data:
             raise ValueError("无法导入该路径或内容：" + path[:240])
-        size += length
         seen.add(path.casefold())
-    if size > MAX_BYTES:
-        raise ValueError("文本文件总大小超过 8 MB，请选择更小的目录")
 
 
 def clone(url, branch):
@@ -139,10 +129,8 @@ def clone(url, branch):
             info, raw = row.split(b"\t", 1)
             mode, _, sha, n = info.split()
             path = raw.decode(errors="replace")
-            if mode in (b"100644", b"100755") and int(n) <= MAX_FILE and allowed(path):
+            if mode in (b"100644", b"100755") and allowed(path):
                 entries.append((path, sha, int(n)))
-        if len(entries) > MAX_FILES or sum(x[2] for x in entries) > MAX_BYTES:
-            raise ValueError("仓库过大，请改用本地文件夹导入子目录")
         blobs = git("cat-file", "--batch", data=b"".join(sha + b"\n" for _, sha, _ in entries))
         files = {}
         offset = 0
@@ -150,9 +138,8 @@ def clone(url, branch):
             start = blobs.index(b"\n", offset) + 1
             offset = start + n + 1
             try:
-                text = blobs[start : start + n].decode()
-                if "\0" not in text:
-                    files[path] = text
+                if blobs.find(b"\0", start, start + n) == -1:
+                    files[path] = str(memoryview(blobs)[start : start + n], "utf-8")
             except UnicodeDecodeError:
                 continue
         return url.split("/")[-1].removesuffix(".git"), branch, files

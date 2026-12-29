@@ -5,7 +5,7 @@ import tempfile
 from pathlib import Path
 from uuid import uuid4
 
-from .agent import implement
+from .agent.offline import implement
 from .workspace import DEMO
 
 

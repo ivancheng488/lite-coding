@@ -382,3 +382,80 @@ def test_analysis_with_little_budget_left_reserves_space_for_input_and_answer(tm
         assert "分析核心模块" in sent[-1]["messages"][1]["content"]
         size = sum(len(m["content"].encode()) for m in sent[-1]["messages"])
         assert size + sent[-1]["max_tokens"] < 6620
+
+
+def test_missing_model_answer_still_counts_usage(tmp_path, monkeypatch):
+    import httpx
+
+    monkeypatch.setenv("LITE_MODEL", "test-coder")
+    monkeypatch.setenv("LITE_BASE_URL", "http://localhost:1234/v1")
+
+    def respond(request):
+        return httpx.Response(200, json={"choices": [], "usage": {"total_tokens": 73}})
+
+    with TestClient(create_app(tmp_path, transport=httpx.MockTransport(respond))) as session:
+        result = finish(session, start(session, "解释购物车", engine="model"))
+        assert result["status"] == "failed"
+        assert result["tokens"] == 73
+        assert result["events"][-1]["kind"] == "error"
+        assert result["diff"] == ""
+
+
+def test_reconnect_only_replays_events_after_cursor(client):
+    import json
+
+    path = start(client, "查看工作区")
+    events = finish(client, path)["events"]
+    cursor = events[0]["id"]
+    stream = client.get(path + "/events", params={"after": cursor})
+    replayed = [json.loads(line[6:]) for line in stream.text.splitlines() if line.startswith("data: ")]
+    assert replayed == [*events[1:], {}]
+    assert stream.text.count("event: end") == 1
+    assert client.get("/api/tasks/missing/events").status_code == 404
+
+
+def test_import_many_small_files_and_reject_empty_snapshot(client):
+    files = {f"src/file_{i}.py": "pass\n" for i in range(1501)}
+    response = client.post("/api/repos", json={"name": "many-files", "files": files})
+    assert response.is_success, response.text
+    task = finish(client, start(client, "查看工作区", repo=response.json()["id"]))
+    assert "1501 个文本文件" in task["events"][-1]["text"]
+    assert client.post("/api/repos", json={"name": "empty", "files": {}}).status_code == 400
+
+
+@pytest.mark.parametrize("count, size", [(1501, 1), (1, 9_000_000), (36, 250_000)])
+def test_clone_text_files(monkeypatch, count, size):
+    from subprocess import CompletedProcess
+
+    from backend.workspace import clone
+
+    sha = b"a" * 40
+    names = [f"src/{i}.txt" for i in range(count)]
+    length = str(size).encode()
+    value = b"x" * size
+    tree = b"".join(
+        b"100644 blob " + sha + b" " + length + b"\t" + name.encode() + b"\0" for name in names
+    )
+
+    def git(cmd, **kwargs):
+        if "cat-file" in cmd:
+            assert kwargs["input"] == (sha + b"\n") * len(names)
+            data = (sha + b" blob " + length + b"\n" + value + b"\n") * len(names)
+        else:
+            outputs = {"clone": b"", "rev-parse": b"main\n", "ls-tree": tree}
+            data = next(data for key, data in outputs.items() if key in cmd)
+        return CompletedProcess(cmd, 0, stdout=data)
+
+    monkeypatch.setattr("backend.workspace.subprocess.run", git)
+    _, _, files = clone("https://github.com/example/many-files", "main")
+    assert files == dict.fromkeys(names, value.decode())
+
+
+@pytest.mark.parametrize("count, size", [(1, 9_000_000), (36, 250_000)])
+def test_large_text_import_preserves_contents(client, tmp_path, count, size):
+    from backend.store import Store
+
+    files = {f"file-{i}.txt": "a" * size for i in range(count)}
+    response = client.post("/api/repos", json={"name": "large", "files": files})
+    assert response.is_success, response.text
+    assert Store(tmp_path).files(response.json()["id"]) == files

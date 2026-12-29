@@ -41,15 +41,13 @@ export async function readFolder(list: FileList) {
   const files: Record<string, string> = Object.create(null)
   const decoder = new TextDecoder('utf-8', { fatal: true })
   const name = list[0].webkitRelativePath.split('/')[0]
-  let size = 0,
-    skipped = 0
+  let skipped = 0
   for (const file of list) {
     const path = file.webkitRelativePath.slice(name.length + 1)
     if (
       /(^|\/)(\.git|\.ssh|\.venv|\.aws|\.lite|\.npmrc|\.netrc|\.pypirc|id_rsa|id_ed25519|node_modules|__pycache__|dist|build|\.DS_Store)(\/|$)|(^|\/)\.env|\.(pem|key|p12)$/i.test(
         path,
-      ) ||
-      file.size > 300000
+      )
     ) {
       skipped++
       continue
@@ -66,9 +64,6 @@ export async function readFolder(list: FileList) {
       continue
     }
     files[path] = value
-    size += file.size
-    if (size > 8000000 || Object.keys(files).length > 1500)
-      throw Error('目录过大，请选择 8 MB、1500 个文本文件以内的目录')
   }
   return { name, files, skipped }
 }
