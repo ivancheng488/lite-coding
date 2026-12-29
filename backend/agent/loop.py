@@ -6,19 +6,33 @@ import json
 
 from ..models.base import ChatModel
 from ..tools.registry import ToolRegistry
-from .budget import record_usage, remaining_tokens, request_payload
+from .budget import fits_repair, record_usage, remaining_tokens, request_payload
 from .checks import Checks
-from .context import AnalysisEvidence, initial_messages, trim_history
+from .compaction import DEFAULT_CONTEXT_BYTES, OMITTED
+from .context import AnalysisEvidence, initial_context
 
 MAX_ROUNDS = 12
 MAX_CALLS_PER_ROUND = 12
 
 
-async def generate(task, files, action, history, base, *, model: ChatModel, limit, emit, diff=""):
+async def generate(
+    task,
+    files,
+    action,
+    history,
+    base,
+    *,
+    model: ChatModel,
+    limit,
+    emit,
+    diff="",
+    window=DEFAULT_CONTEXT_BYTES,
+):
     analysis = task["intent"] == "analysis"
     evidence = AnalysisEvidence() if analysis else None
     checks = Checks(files, emit) if action == "approve" else None
-    messages = await asyncio.to_thread(initial_messages, task, files, action, history, diff, emit)
+    turns = []
+    context = await asyncio.to_thread(initial_context, task, files, action, history, diff, emit, window)
     tools = ToolRegistry(
         files, base, emit, intent=task["intent"], approved=action == "approve", checks=checks
     )
@@ -26,9 +40,9 @@ async def generate(task, files, action, history, base, *, model: ChatModel, limi
     for step in range(MAX_ROUNDS):
         remaining = remaining_tokens(task, limit)
         emit("step", f"请求 {model.name} · 第 {step + 1} 轮")
-        payload = request_payload(messages, tools.schemas, step, remaining, analysis=analysis)
-        if "tools" not in payload:
-            emit("step", "停止查找文件，汇总已有证据")
+        payload = request_payload(
+            context, turns, tools.schemas, remaining, analysis=analysis, window=window, emit=emit
+        )
 
         reply = await model.complete(**payload)
         record_usage(task, reply.usage, limit, emit)
@@ -39,9 +53,12 @@ async def generate(task, files, action, history, base, *, model: ChatModel, limi
             if not reply.message.get("content"):
                 raise ValueError("模型未返回内容")
             if checks and files.version:
-                feedback = await checks.feedback(task)
-                if feedback and step + 1 < MAX_ROUNDS and task["tokens"] < limit:
-                    messages.extend([reply.message, {"role": "user", "content": feedback}])
+                can_retry = step + 1 < MAX_ROUNDS and fits_repair(
+                    context, tools.schemas, limit - task["tokens"], window
+                )
+                feedback = await checks.feedback(task, can_retry=can_retry)
+                if feedback:
+                    turns.append([reply.message, {"role": "user", "content": feedback}])
                     continue
             return reply.message["content"]
         if "tools" not in payload:
@@ -49,11 +66,8 @@ async def generate(task, files, action, history, base, *, model: ChatModel, limi
         if len(calls) > MAX_CALLS_PER_ROUND:
             raise ValueError("单轮工具调用次数超限")
 
-        messages.append(reply.message)
-        async for result in run_tools(calls, tools, evidence, emit):
-            messages.append(result)
-        if not analysis:
-            trim_history(messages)
+        results = [result async for result in run_tools(calls, tools, evidence, emit)]
+        turns.append([reply.message, *results])
     raise ValueError(f"超过 {MAX_ROUNDS} 轮工具调用，已停止")
 
 
@@ -81,4 +95,6 @@ async def run_tools(calls, tools, evidence, emit):
         except (KeyError, ValueError, TypeError) as exc:
             result = "工具错误：" + str(exc)
             emit("tool", label + " · 失败")
-        yield {"role": "tool", "tool_call_id": call["id"], "content": result[:6000]}
+        if len(result) > 6000:
+            result = result[:4000] + OMITTED + result[-(2000 - len(OMITTED)) :]
+        yield {"role": "tool", "tool_call_id": call["id"], "content": result}

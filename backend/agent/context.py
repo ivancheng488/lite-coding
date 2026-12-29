@@ -1,44 +1,68 @@
-"""Assemble conversation history and bound the size of tool observations."""
+"""Separate pinned instructions from replaceable repository and conversation evidence."""
 
 import json
+import re
 
+from .compaction import DEFAULT_CONTEXT_BYTES, Context, excerpt
 from .overview import clip, overview
-from .prompt import SUMMARY_PROMPT, system_prompt
+from .prompt import system_prompt
 
 
-def initial_messages(task, files, action, history, diff, emit):
-    analysis = task["intent"] == "analysis"
+def history_digest(history, request, plan):
+    """Rebuild from task events so follow-ups work after a restart, without hidden model state."""
+    lines = []
+    seen = {request, plan, ""}
+    labels = {"user": "需求", "answer": "答复", "plan": "先前方案", "finding": "审查"}
+    for event in reversed(history):
+        kind = event["kind"]
+        text = event["text"]
+        if kind == "test":
+            text = "验证 " + event.get("status", "") + " " + excerpt(text, 480)
+        elif kind in labels:
+            if text in seen or (
+                kind == "user"
+                and (text.startswith("批准方案 V") or request.startswith(text + "\n补充要求"))
+            ):
+                continue
+            seen.add(text)
+            text = labels[kind] + " " + excerpt(text, 960)
+        else:
+            continue
+        lines.append(text)
+    if not lines:
+        return ""
+    return "\n历史摘要（仅供参考）\n" + "\n".join(reversed(lines))
+
+
+def diff_sections(diff, window):
+    if not diff:
+        return []
+    # Keep paths from the middle of long patches discoverable after excerpting.
+    if len(diff.encode()) <= window // 3:
+        return ["\n当前差异（节选）\n" + diff]
+    headers = re.findall(r"^diff --git .+$", diff, re.MULTILINE)
+    parts = []
+    if headers:
+        parts.append(f"\n变更清单（共 {len(headers)} 项）\n" + "\n".join(headers))
+    parts.append("\n当前差异（节选）\n" + excerpt(diff, window))
+    return parts
+
+
+def initial_context(task, files, action, history, diff, emit, window=DEFAULT_CONTEXT_BYTES):
     writable = action == "approve"
-    system = system_prompt(task["intent"], writable)
-    if analysis:
-        emit("step", "在本地整理目录、依赖和源码声明")
-        context = "当前请求\n" + task["request"] + "\n" + overview(files)
-    else:
-        context = "文件列表（前 100 项）\n" + "\n".join(sorted(files)[:100])[:4000]
-    if diff:
-        context += "\n当前差异（节选）\n" + diff[:6000]
+    request = "当前请求\n" + task["request"]
+    plan = task["plan"] if writable or action == "revise" else ""
+    if plan:
+        request += ("\n批准的方案\n" if writable else "\n待修订方案\n") + plan
+    sections = diff_sections(diff, window)
     if task["intent"] != "review":
-        context += (
-            "\n历史摘要\n"
-            + "\n".join(
-                e["text"][:800] for e in history[:-1] if e["kind"] in ("answer", "user", "plan")
-            )[-4000:]
-        )
-    if not analysis:
-        context += "\n当前请求\n" + task["request"]
-    if writable or action == "revise":
-        context += ("\n批准的方案\n" if writable else "\n待修订方案\n") + task["plan"]
-    return [{"role": "system", "content": system}, {"role": "user", "content": context}]
-
-
-def summary_messages(messages, space):
-    # Drop intermediate reasoning and tool metadata on the final, tool-free request.
-    question = messages[1]["content"]
-    observations = "\n".join(m["content"] for m in messages if m["role"] == "tool")
-    context = clip(question, space)
-    if observations:
-        context += clip("\n补充读取记录：\n" + observations, space - len(context.encode()))
-    return [{"role": "system", "content": SUMMARY_PROMPT}, {"role": "user", "content": context}]
+        sections.append(excerpt(history_digest(history, task["request"], plan), window))
+    if task["intent"] == "analysis":
+        emit("step", "在本地整理目录、依赖和源码声明")
+        sections.append("\n" + overview(files))
+    else:
+        sections.append("\n文件列表（前 100 项）\n" + "\n".join(sorted(files)[:100]))
+    return Context(system_prompt(task["intent"], writable), request, sections)
 
 
 class AnalysisEvidence:
@@ -62,10 +86,3 @@ class AnalysisEvidence:
         self.seen.add(signature)
         emit("tool", label)
         return label + "\n" + excerpt + ("\n[节选]" if excerpt != value else "")
-
-
-def trim_history(messages):
-    # Keep the newest observations verbatim and preserve tool call / response pairs.
-    for item in messages[2:-8]:
-        if item["role"] == "tool" and len(item["content"]) > 500:
-            item["content"] = item["content"][:450] + "\n[已裁剪，可重新读取]"

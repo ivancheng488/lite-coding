@@ -1,11 +1,11 @@
-"""Reserve room for answers and account for actual, task-wide model usage."""
+"""Keep the per-request context window distinct from cumulative provider billing."""
 
-import json
-
-from .context import summary_messages
+from .compaction import Context, size
 from .prompt import SUMMARY_PROMPT
 
 MAX_OUTPUT = 4096
+MIN_OUTPUT = 512
+FRAMING = 256
 
 
 def remaining_tokens(task, limit):
@@ -27,18 +27,42 @@ def record_usage(task, usage, limit, emit):
         raise ValueError("模型服务未返回 Token 用量，无法执行预算控制")
 
 
-def request_payload(messages, tools, step, remaining, *, analysis):
-    if not analysis:
-        return {"messages": messages, "tools": tools, "max_tokens": min(MAX_OUTPUT, remaining)}
-    # Use byte lengths as conservative estimates, never as reported token usage.
-    size = len(json.dumps(messages, ensure_ascii=False).encode()) + 256
-    tool_size = len(json.dumps(tools, ensure_ascii=False).encode())
-    if step < 2 and remaining >= 2 * (size + MAX_OUTPUT) + tool_size + 6000:
-        return {"messages": messages, "tools": tools, "max_tokens": MAX_OUTPUT}
-    available = remaining - len(SUMMARY_PROMPT.encode()) - 256
-    if available < 512:
-        raise ValueError("剩余 Token 预算不足以生成分析，请新建任务后重试")
-    space = available - min(MAX_OUTPUT, available // 2)
-    summary = summary_messages(messages, space)
-    used = len(summary[1]["content"].encode())
-    return {"messages": summary, "max_tokens": min(MAX_OUTPUT, available - used)}
+def fits_repair(context, tools, remaining, window):
+    # Do not discard a tested worktree because another repair cannot afford its prompt.
+    minimum = size(context.messages("", [])) + size(tools) + 256
+    return minimum <= min(window, remaining - FRAMING - MIN_OUTPUT)
+
+
+def request_payload(context, turns, tools, remaining, *, analysis, window, emit):
+    # Serialized bytes are a conservative proxy. Only provider usage is billed.
+    hard = min(window, remaining - FRAMING - MIN_OUTPUT)
+    tool_cost = size(tools)
+    minimum = size(context.messages("", []))
+    final = False
+    if analysis:
+        prompt = min(window, size(context.messages("".join(context.sections), turns)))
+        reserve = 2 * (prompt + MAX_OUTPUT + FRAMING) + tool_cost + 6000
+        final = len(turns) >= 2 or minimum + tool_cost > hard or remaining < reserve
+    if final:
+        emit("step", "停止查找文件，汇总已有证据")
+        observations = [item["content"] for turn in turns for item in turn if item["role"] == "tool"]
+        evidence = ["\n补充读取记录：\n" + "\n".join(observations)] if observations else []
+        context = Context(SUMMARY_PROMPT, context.request, evidence + context.sections)
+        turns = []
+        minimum = size(context.messages("", []))
+        tool_cost = 0
+    if minimum + tool_cost > hard:
+        raise ValueError(
+            "上下文窗口或剩余 Token 预算不足以保留完整请求、方案和工具定义，请缩短需求或新建任务。"
+        )
+
+    # As the task budget shrinks, prefer leaving enough for subsequent reasoning and verification.
+    target = min(hard, max(6000, remaining // 3, minimum + tool_cost + 2048))
+    messages = context.fit(turns, target - tool_cost, emit=emit)
+    output = min(MAX_OUTPUT, remaining - FRAMING - tool_cost - size(messages))
+    if output < MIN_OUTPUT:
+        raise ValueError("剩余 Token 预算不足以生成回答，请新建任务")
+    payload = {"messages": messages, "max_tokens": output}
+    if not final:
+        payload["tools"] = tools
+    return payload

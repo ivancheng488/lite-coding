@@ -407,11 +407,16 @@ onUnmounted(() => {
           <template v-for="entry in task.events" :key="entry.id">
             <div v-if="entry.kind === 'user'" class="user">{{ entry.text }}</div>
             <div
-              v-else-if="entry.kind === 'step' || entry.kind === 'tool' || entry.kind === 'usage'"
+              v-else-if="
+                entry.kind === 'step' ||
+                entry.kind === 'tool' ||
+                entry.kind === 'usage' ||
+                entry.kind === 'compact'
+              "
               class="step"
             >
               <Terminal v-if="entry.kind === 'tool'" /><Cpu
-                v-else-if="entry.kind === 'usage'"
+                v-else-if="entry.kind === 'usage' || entry.kind === 'compact'"
               /><Check v-else />{{ entry.text }}
             </div>
             <details v-else-if="entry.kind === 'test'">

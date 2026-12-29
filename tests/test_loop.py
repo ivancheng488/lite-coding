@@ -1,6 +1,8 @@
 import asyncio
 import json
 
+from backend.agent.budget import FRAMING
+from backend.agent.compaction import size
 from backend.agent.loop import generate
 from backend.models.base import Reply
 
@@ -27,7 +29,7 @@ def test_loop_pairs_tool_outputs_with_calls_without_http():
                 {"role": "tool", "tool_call_id": "a", "content": "src/main.py"},
                 {"role": "tool", "tool_call_id": "b", "content": "src/main.py:1: print('hello')"},
             ]
-            assert max_tokens == 85
+            assert max_tokens == 5000 - 15 - FRAMING - size(tools) - size(messages)
             return Reply({"content": "src/main.py"}, {"total_tokens": 10})
 
     files = {"src/main.py": "print('hello')", "README.md": "Usage"}
@@ -40,7 +42,7 @@ def test_loop_pairs_tool_outputs_with_calls_without_http():
             [],
             files.copy(),
             model=Model(),
-            limit=100,
+            limit=5000,
             emit=lambda *args, **kwargs: None,
         )
     )

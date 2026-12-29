@@ -178,7 +178,7 @@ def test_failed_or_cancelled_runs_cannot_change_a_snapshot(tmp_path, monkeypatch
 
     monkeypatch.setenv("LITE_MODEL", "test-coder")
     monkeypatch.setenv("LITE_BASE_URL", "http://localhost:1234/v1")
-    monkeypatch.setenv("LITE_TOKEN_BUDGET", "50")
+    monkeypatch.setenv("LITE_TOKEN_BUDGET", "5000")
 
     async def respond(request):
         if failure == "cancel":
@@ -200,7 +200,7 @@ def test_failed_or_cancelled_runs_cannot_change_a_snapshot(tmp_path, monkeypatch
             200,
             json={
                 "choices": [{"message": msg}],
-                "usage": {"total_tokens": 51 if failure == "budget" else 25},
+                "usage": {"total_tokens": 5001 if failure == "budget" else 25},
             },
         )
 
@@ -472,7 +472,7 @@ def edit_value(before, after):
     }
 
 
-def run_repair(tmp_path, monkeypatch, messages):
+def run_repair(tmp_path, monkeypatch, messages, *, usage=10):
     monkeypatch.setenv("LITE_MODEL", "test-coder")
     monkeypatch.setenv("LITE_BASE_URL", "http://localhost:1234/v1")
     monkeypatch.setenv("LITE_TOKEN_BUDGET", "60000")
@@ -489,7 +489,7 @@ def run_repair(tmp_path, monkeypatch, messages):
             200,
             json={
                 "choices": [{"message": {"role": "assistant", **next(replies)}}],
-                "usage": {"total_tokens": 10},
+                "usage": {"total_tokens": usage},
             },
         )
 
@@ -565,7 +565,7 @@ def test_interrupted_second_approval_preserves_checkpoint(tmp_path, monkeypatch,
 
     monkeypatch.setenv("LITE_MODEL", "test-coder")
     monkeypatch.setenv("LITE_BASE_URL", "http://localhost:1234/v1")
-    monkeypatch.setenv("LITE_TOKEN_BUDGET", "60")
+    monkeypatch.setenv("LITE_TOKEN_BUDGET", "6000")
     after_edit = threading.Event()
     replies = iter(
         [
@@ -585,7 +585,7 @@ def test_interrupted_second_approval_preserves_checkpoint(tmp_path, monkeypatch,
             after_edit.set()
             if reason == "cancel":
                 await asyncio.sleep(15)
-            tokens = 11
+            tokens = 5951  # Five prior calls used 50 tokens. Exceed the limit by one.
             msg = {"content": "完成"}
         return httpx.Response(
             200,
@@ -617,3 +617,16 @@ def test_interrupted_second_approval_preserves_checkpoint(tmp_path, monkeypatch,
         assert last["diff"] == first["diff"] and last["revision"] == first["revision"]
         assert last["verification"] == first["verification"]
     assert [p.name for p in (tmp_path / "workspaces").iterdir()] == [first["workspace"]]
+
+
+def test_repair_budget_preflight_keeps_last_failed_diff(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(
+        "backend.agent.checks.verify", AsyncMock(return_value=("测试失败", "AssertionError"))
+    )
+    data, requests = run_repair(
+        tmp_path, monkeypatch, [edit_value(0, 1), {"content": "完成一次修改"}], usage=19900
+    )
+    assert len(requests) == 3 and data["tokens"] == 59700
+    assert data["status"] == "needs_fix" and "+value = 1" in data["diff"]

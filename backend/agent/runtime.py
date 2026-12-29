@@ -164,6 +164,7 @@ class TaskRuntime:
                     diff=await asyncio.to_thread(self.store.workspaces.diff, task),
                     model=model,
                     limit=config["budget"],
+                    window=config["context_bytes"],
                     emit=emit,
                 )
         if task["intent"] in ("code", "plan"):
