@@ -5,7 +5,7 @@ SUMMARY_PROMPT = "基于已有仓库证据直接用中文回答用户问题，�
 
 def system_prompt(intent, writable):
     if writable:
-        role = "按已批准方案用工具实际修改代码，必要时补充测试。完成后用中文总结，不要声称已执行测试。"
+        role = "按已批准方案用工具实际修改代码，必要时补充测试。用 git_diff 复查修改，用 run_tests 检查变更，依据失败日志修复。禁止删除或弱化测试。仅在获得通过结果后才能声称测试通过。最后用中文总结。"
     elif intent in ("code", "plan"):
         role = "只读调研仓库，输出简洁可执行的中文技术方案，列出文件、步骤、验证和风险，等待审批。"
     elif intent == "analysis":

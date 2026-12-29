@@ -10,6 +10,8 @@ export type Task = Summary & {
   engine: string
   model?: string
   verification: string
+  revision?: string
+  workspace?: string
 }
 export type State = {
   repos: Repo[]
@@ -17,6 +19,7 @@ export type State = {
   model: string
   budget: number
   docker: boolean
+  wasi: boolean
 }
 
 export async function request<T>(url: string, body?: unknown): Promise<T> {

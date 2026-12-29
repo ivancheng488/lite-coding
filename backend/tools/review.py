@@ -5,7 +5,7 @@ def report_finding(files, base, emit, path, line, severity, title, description):
     lines = files.get(path, "").splitlines()
     if type(line) is not int or not 1 <= line <= len(lines) or severity not in ("high", "medium", "low"):
         raise ValueError("文件、行号或严重等级无效")
-    if base != files:
+    if getattr(base, "revision", base) != getattr(files, "revision", files):
         matcher = difflib.SequenceMatcher(None, base.get(path, "").splitlines(), lines)
         if not any(
             tag in ("insert", "replace") and start < line <= end

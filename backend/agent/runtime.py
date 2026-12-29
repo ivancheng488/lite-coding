@@ -3,11 +3,11 @@
 import asyncio
 import hashlib
 import time
+from contextlib import suppress
 from functools import partial
 from uuid import uuid4
 
-from ..verify import verify
-from ..workspace import clone, validate
+from ..verify import PASSED, SKIPPED
 from . import offline
 from .intent import classify
 from .loop import generate
@@ -33,7 +33,7 @@ class TaskRuntime:
         return task
 
     def start(self, *, repo, text, intent, engine):
-        if self.store.files(repo) is None or not text.strip():
+        if not self.store.has_repo(repo) or not text.strip():
             raise TaskError(400, "请选择仓库并填写需求")
         task = {
             "id": uuid4().hex,
@@ -93,29 +93,44 @@ class TaskRuntime:
     async def _run(self, task, action, config):
         store = self.store
         emit = partial(store.event, task)
+        work = None
+        previous = task.copy()
+        saved = False
         try:
-            files = store.snapshot(task)
+            if action == "approve":
+                checkout = asyncio.create_task(asyncio.to_thread(store.workspaces.checkout, task))
+                try:
+                    work = await asyncio.shield(checkout)
+                except asyncio.CancelledError:
+                    work = await checkout
+                    raise
+                files = work
+            else:
+                files = await asyncio.to_thread(store.snapshot, task)
             planning = action != "approve" and task["intent"] in ("code", "plan")
             emit("step", "读取工作区 · " + str(len(files)) + " 个文件")
-            message = await self._execute(task, files, action, planning, config, emit)
+            message = await self._execute(task, files, action, config, emit)
             if planning:
                 task["plan"] = message
                 task["version"] += 1
                 emit("plan", message, version=task["version"])
                 task["status"] = "waiting"
             else:
-                if action == "approve":
-                    if files == store.snapshot(task):
+                if work is not None:
+                    if not work.stage():
                         raise ValueError("没有产生新的代码变更，请检查方案和工具记录。")
-                    emit("step", "检查测试环境")
-                    task["verification"], log = await verify(
-                        files, task["repo"] == "demo" and task["engine"] == "local"
-                    )
-                    emit("test", log, status=task["verification"])
+                    work.checkpoint()
+                    task.update(workspace=work.root.name, revision=work.revision)
                 emit("answer", message)
                 task["status"] = "done"
-            store.save(task, files if action == "approve" or task["intent"] == "sync" else None)
+                if work is not None and task["verification"] != PASSED:
+                    task["status"] = "unverified" if task["verification"] == SKIPPED else "needs_fix"
+            store.save(task)
+            saved = True
+            if work is not None:
+                work.writable = False
         except asyncio.CancelledError:
+            task = {**previous, "tokens": task["tokens"]}
             task["status"] = "cancelled"
             emit("step", "任务已取消，未保存本轮改动")
             store.save(task)
@@ -124,14 +139,20 @@ class TaskRuntime:
                 "error",
                 str(exc) if type(exc) is ValueError else "执行失败，请检查模型连接、响应格式与工作区",
             )
+            task = {**previous, "tokens": task["tokens"]}
             task["status"] = "failed"
             store.save(task)
         finally:
             self.jobs.pop(task["id"], None)
+            if work is not None and not saved:
+                await asyncio.to_thread(store.workspaces.discard, task["repo"], work)
+            elif work is not None and previous.get("workspace"):
+                with suppress(ValueError):
+                    await asyncio.to_thread(store.workspaces.retire, task["repo"], previous)
 
-    async def _execute(self, task, files, action, planning, config, emit):
+    async def _execute(self, task, files, action, config, emit):
         if task["intent"] == "sync":
-            return await self._sync(task, files, emit)
+            return await self._sync(task, emit)
         if task["engine"] == "model" and task["intent"] != "inspect":
             async with self.model_factory(config) as model:
                 return await generate(
@@ -139,35 +160,25 @@ class TaskRuntime:
                     files,
                     action,
                     self.store.events(task["id"]),
-                    self.store.files(task["repo"]),
+                    await asyncio.to_thread(self.store.files, task["repo"]),
+                    diff=await asyncio.to_thread(self.store.workspaces.diff, task),
                     model=model,
                     limit=config["budget"],
                     emit=emit,
                 )
-        if action == "approve":
-            return offline.implement(files)
-        if planning:
-            if task["repo"] != "demo" or not any(
-                w in task["request"] for w in ("数量", "负数", "购物车", "quantity")
-            ):
-                raise ValueError("本地模式支持分析仓库和示例数量修复。自定义编码任务请先配置模型。")
-            return offline.plan(task)
+        if task["intent"] in ("code", "plan"):
+            raise ValueError("本地模式支持查看仓库概览。制定方案和修改代码请使用模型模式。")
         return offline.answer(task, files)
 
-    async def _sync(self, task, files, emit):
+    async def _sync(self, task, emit):
         remote = self.store.remote(task["repo"])
         if not remote:
             raise ValueError("本地快照没有远程地址，请重新导入文件夹")
-        base = self.store.files(task["repo"])
-        if files != base:
+        if task.get("workspace"):
             raise ValueError("此任务有未导出的潜在变更，请新建任务后同步仓库")
         emit("step", "从远程仓库获取最新快照")
-        name, branch, fresh = await asyncio.to_thread(clone, *remote)
-        validate(fresh)
-        if fresh == base:
+        key = uuid4().hex
+        if not await asyncio.to_thread(self.store.add_remote, key, *remote, task["repo"]):
             return "仓库已是最新版本。"
-        task["repo"] = uuid4().hex
-        self.store.add_repo(task["repo"], name, branch, fresh, remote[0])
-        files.clear()
-        files.update(fresh)
+        task["repo"] = key
         return "已切换到最新快照，历史任务的仓库副本保留。"

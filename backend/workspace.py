@@ -1,52 +1,4 @@
-import difflib
-import os
 import re
-import subprocess
-import tempfile
-
-DEMO = {
-    "README.md": "# tiny-cart\n\n一个零依赖的 Python 购物车。价格以分为单位。\n\n运行测试：python -m unittest discover\n",
-    "cart.py": '''"""Shopping cart amounts in cents."""
-
-
-def subtotal(price, quantity):
-    """Calculate the amount of one line item."""
-    return price * quantity
-
-
-def total(items):
-    """Sum (price, quantity) pairs."""
-    return sum(subtotal(price, quantity) for price, quantity in items)
-''',
-    "test_cart.py": """import unittest
-
-from cart import subtotal, total
-
-
-class CartTest(unittest.TestCase):
-    def test_total(self):
-        self.assertEqual(total([(200, 2), (100, 1)]), 500)
-""",
-}
-
-
-def patch(base, files):
-    result = []
-    for path, content in sorted(files.items()):
-        if base.get(path) == content:
-            continue
-        result.append(f"diff --git a/{path} b/{path}\n")
-        if path not in base:
-            result.append("new file mode 100644\n")
-        lines = difflib.unified_diff(
-            base.get(path, "").splitlines(True),
-            content.splitlines(True),
-            fromfile="a/" + path if path in base else "/dev/null",
-            tofile="b/" + path,
-        )
-        for line in lines:
-            result.append(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n")
-    return "".join(result)
 
 
 def allowed(path):
@@ -86,60 +38,8 @@ def validate(files):
         seen.add(path.casefold())
 
 
-def clone(url, branch):
+def validate_remote(url, branch):
     if not re.fullmatch(r"https://(github\.com|gitee\.com)/[\w.-]+/[\w.-]+", url):
         raise ValueError("请输入 GitHub 或 Gitee 的公开 HTTPS 仓库地址")
     if branch and not re.fullmatch(r"[\w][\w./-]{0,150}", branch):
         raise ValueError("分支名无效")
-    with tempfile.TemporaryDirectory() as tmp:
-
-        def git(*args, data=None):
-            return subprocess.run(
-                ["git", "-c", "http.followRedirects=false", *args],
-                env={
-                    "PATH": os.environ["PATH"],
-                    "HOME": tmp,
-                    "GIT_CONFIG_NOSYSTEM": "1",
-                    "GIT_TERMINAL_PROMPT": "0",
-                    "GIT_ALLOW_PROTOCOL": "https",
-                },
-                cwd=tmp,
-                timeout=45,
-                check=True,
-                capture_output=True,
-                input=data,
-            ).stdout
-
-        git(
-            "clone",
-            "--quiet",
-            "--depth=1",
-            "--no-checkout",
-            "--no-tags",
-            *(["--branch", branch] if branch else []),
-            "--",
-            url,
-            ".",
-        )
-        branch = git("rev-parse", "--abbrev-ref", "HEAD").decode().strip()
-        entries = []
-        for row in git("ls-tree", "-rlz", "HEAD").split(b"\0"):
-            if not row:
-                continue
-            info, raw = row.split(b"\t", 1)
-            mode, _, sha, n = info.split()
-            path = raw.decode(errors="replace")
-            if mode in (b"100644", b"100755") and allowed(path):
-                entries.append((path, sha, int(n)))
-        blobs = git("cat-file", "--batch", data=b"".join(sha + b"\n" for _, sha, _ in entries))
-        files = {}
-        offset = 0
-        for path, _, n in entries:
-            start = blobs.index(b"\n", offset) + 1
-            offset = start + n + 1
-            try:
-                if blobs.find(b"\0", start, start + n) == -1:
-                    files[path] = str(memoryview(blobs)[start : start + n], "utf-8")
-            except UnicodeDecodeError:
-                continue
-        return url.split("/")[-1].removesuffix(".git"), branch, files

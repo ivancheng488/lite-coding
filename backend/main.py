@@ -19,7 +19,7 @@ from .models import deepseek
 from .models.base import open_model
 from .models.config import config
 from .store import Store
-from .workspace import clone, patch, validate
+from .verify import wasi_available
 
 
 class ModelConfig(BaseModel):
@@ -83,7 +83,7 @@ def create_app(root=Path(".lite"), transport=None):
     async def detail(key: str):
         task = runtime.get(key)
         return dict(
-            **task, events=store.events(key), diff=patch(store.files(task["repo"]), store.snapshot(task))
+            **task, events=store.events(key), diff=await asyncio.to_thread(store.workspaces.diff, task)
         )
 
     @app.get("/api/tasks/{key}/events")
@@ -132,23 +132,23 @@ def create_app(root=Path(".lite"), transport=None):
             "model": settings["model"] if settings["url"] else "",
             "budget": settings["budget"],
             "docker": bool(shutil.which("docker")),
+            "wasi": wasi_available(),
         }
 
     @app.post("/api/repos")
     async def add(req: Repo):
-        name, branch, files = req.name, "local", req.files
+        key = uuid4().hex
         try:
             if req.url:
-                name, branch, files = await asyncio.to_thread(clone, req.url, req.branch)
-            if not name.strip():
-                raise ValueError("请填写仓库名称")
-            validate(files)
+                await asyncio.to_thread(store.add_remote, key, req.url, req.branch)
+            else:
+                if not req.name.strip():
+                    raise ValueError("请填写仓库名称")
+                await asyncio.to_thread(store.add_repo, key, req.name, "local", req.files, "")
         except ValueError as exc:
             raise HTTPException(400, str(exc))
         except (OSError, subprocess.SubprocessError):
             raise HTTPException(400, "拉取失败，请检查网络、仓库地址和分支")
-        key = uuid4().hex
-        store.add_repo(key, name, branch, files, req.url)
         return {"id": key}
 
     @app.get("/api/tasks/{key}/patch")

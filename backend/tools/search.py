@@ -6,8 +6,9 @@ def list_files(files, prefix, offset):
 
 def search(files, text):
     matches = []
-    for path, data in files.items():
-        for i, line in enumerate(data.splitlines(), 1):
+    for path in files:
+        lines = files.lines(path) if hasattr(files, "lines") else files[path].splitlines()
+        for i, line in enumerate(lines, 1):
             if text in line:
                 matches.append(f"{path}:{i}: {line[:300]}")
                 if len(matches) == 40:

@@ -89,6 +89,11 @@ def manifest(path, text):
 
 
 def overview(files):
+    def prefix(path, limit):
+        if hasattr(files, "prefix"):
+            return files.prefix(str(path), limit)
+        return files[str(path)][:limit]
+
     paths = sorted(map(PurePosixPath, files), key=lambda p: (len(p.parts), str(p)))
     roots = Counter(p.parts[0] + "/" if len(p.parts) > 1 else p.name for p in paths)
     ext = Counter(p.suffix.lower() for p in paths if p.suffix)
@@ -100,13 +105,13 @@ def overview(files):
     metadata = []
     for p in paths:
         if p.name.lower() in MANIFESTS:
-            metadata.append(f"{p}\n{clip(manifest(p, files[str(p)]), 2000)}")
+            metadata.append(f"{p}\n{clip(manifest(p, prefix(p, 64000)), 2000)}")
             if len(metadata) >= 4:
                 break
     parts.append(clip("\n".join(metadata), 3000))
     readme = next((p for p in paths if p.stem.lower() == "readme"), None)
     if readme:
-        parts.append(f"{readme}\n{clip(files[str(readme)], 850)}")
+        parts.append(f"{readme}\n{clip(prefix(readme, 850), 850)}")
     parts.append("源码路径与主要声明（按文件节选）")
     # Prioritize production code over docs, tests and generated output.
     secondary = {"docs", "doc", "test", "tests", "examples", "vendor", "build", "dist", "fixtures"}
@@ -119,7 +124,7 @@ def overview(files):
     )
     left = 6100
     for p in sources:
-        symbols = list(dict.fromkeys(SYMBOL.findall(files[str(p)][:16000])))[:10]
+        symbols = list(dict.fromkeys(SYMBOL.findall(prefix(p, 16000))))[:10]
         row = str(p) + ("  " + ", ".join(symbols)[:125] if symbols else "")
         left -= len(row.encode()) + 1
         if left < 0:

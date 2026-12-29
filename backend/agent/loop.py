@@ -1,22 +1,27 @@
 """Run one bounded model conversation on a private workspace snapshot."""
 
+import asyncio
+import inspect
 import json
 
 from ..models.base import ChatModel
 from ..tools.registry import ToolRegistry
-from ..workspace import patch
 from .budget import record_usage, remaining_tokens, request_payload
+from .checks import Checks
 from .context import AnalysisEvidence, initial_messages, trim_history
 
 MAX_ROUNDS = 12
 MAX_CALLS_PER_ROUND = 12
 
 
-async def generate(task, files, action, history, base, *, model: ChatModel, limit, emit):
+async def generate(task, files, action, history, base, *, model: ChatModel, limit, emit, diff=""):
     analysis = task["intent"] == "analysis"
     evidence = AnalysisEvidence() if analysis else None
-    messages = initial_messages(task, files, action, history, patch(base, files), emit)
-    tools = ToolRegistry(files, base, emit, intent=task["intent"], approved=action == "approve")
+    checks = Checks(files, emit) if action == "approve" else None
+    messages = await asyncio.to_thread(initial_messages, task, files, action, history, diff, emit)
+    tools = ToolRegistry(
+        files, base, emit, intent=task["intent"], approved=action == "approve", checks=checks
+    )
 
     for step in range(MAX_ROUNDS):
         remaining = remaining_tokens(task, limit)
@@ -33,6 +38,11 @@ async def generate(task, files, action, history, base, *, model: ChatModel, limi
         if not calls:
             if not reply.message.get("content"):
                 raise ValueError("模型未返回内容")
+            if checks and files.version:
+                feedback = await checks.feedback(task)
+                if feedback and step + 1 < MAX_ROUNDS and task["tokens"] < limit:
+                    messages.extend([reply.message, {"role": "user", "content": feedback}])
+                    continue
             return reply.message["content"]
         if "tools" not in payload:
             raise ValueError("模型没有按要求输出总结，已停止工具调用")
@@ -40,13 +50,14 @@ async def generate(task, files, action, history, base, *, model: ChatModel, limi
             raise ValueError("单轮工具调用次数超限")
 
         messages.append(reply.message)
-        messages.extend(run_tools(calls, tools, evidence, emit))
+        async for result in run_tools(calls, tools, evidence, emit):
+            messages.append(result)
         if not analysis:
             trim_history(messages)
     raise ValueError(f"超过 {MAX_ROUNDS} 轮工具调用，已停止")
 
 
-def run_tools(calls, tools, evidence, emit):
+async def run_tools(calls, tools, evidence, emit):
     if evidence is not None:
         evidence.begin_round()
     for call in calls:
@@ -57,9 +68,14 @@ def run_tools(calls, tools, evidence, emit):
         label = name + " " + str(args.get("path", args.get("prefix", "")))[:240]
         try:
             if evidence is not None:
-                result = evidence.read(handler, name, args, label, emit)
+                result = await asyncio.to_thread(evidence.read, handler, name, args, label, emit)
             else:
-                result = handler(**args)
+                if inspect.iscoroutinefunction(handler):
+                    result = await handler(**args)
+                elif name == "search":
+                    result = await asyncio.to_thread(handler, **args)
+                else:
+                    result = handler(**args)
                 if name != "report_finding":
                     emit("tool", label)
         except (KeyError, ValueError, TypeError) as exc:

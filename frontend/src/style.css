@@ -203,9 +203,24 @@ i {
 .done {
   background: #26b682;
 }
+.needs_fix,
 .failed {
   background: #de6470;
 }
+.approval-note {
+  margin: 14px 0 0;
+  color: #616579;
+  font-size: 13px;
+  line-height: 1.65;
+}
+.verification-note {
+  font-size: 14px;
+  color: #8a4d0c;
+  padding: 12px 16px;
+  border-radius: 12px;
+  background: #fff6e6;
+}
+.unverified,
 .waiting {
   background: #edaa43;
 }
@@ -601,6 +616,9 @@ input:focus {
   overflow-wrap: anywhere;
 }
 .step svg,
+.metadata {
+  flex-wrap: wrap;
+}
 .metadata svg {
   width: 15px;
 }

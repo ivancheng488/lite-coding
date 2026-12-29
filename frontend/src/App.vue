@@ -35,8 +35,8 @@ import { request, readFolder, type State, type Task } from './api'
 
 const md = new MarkdownIt({ html: false, linkify: false, breaks: true })
 md.disable(['image', 'link', 'autolink'])
-const data = ref<State>({ tasks: [], repos: [], model: '', budget: 0, docker: false })
-const selection = ref('demo'),
+const data = ref<State>({ tasks: [], repos: [], model: '', budget: 0, docker: false, wasi: false })
+const selection = ref(''),
   engine = ref('local'),
   input = ref(''),
   dialog = ref(''),
@@ -72,6 +72,8 @@ const statuses: Record<string, string> = {
   waiting: '待审批',
   running: '执行中',
   done: '已完成',
+  needs_fix: '待修复',
+  unverified: '未验证',
   cancelled: '已取消',
   failed: '失败',
 }
@@ -89,7 +91,7 @@ function startAgain() {
   reset()
   input.value = prompt
 }
-const suggestions = computed(() => [
+const suggestions = [
   {
     name: '分析项目',
     icon: ScanSearch,
@@ -101,11 +103,8 @@ const suggestions = computed(() => [
     name: '修复问题',
     icon: Bug,
     style: 'orange',
-    text: selection.value === 'demo' ? '修复购物车数量校验问题' : '定位并修复代码中的问题',
-    prompt:
-      selection.value === 'demo'
-        ? '修复购物车允许负数数量的问题，并补充测试'
-        : '修复以下问题，并补充测试：',
+    text: '定位并修复代码中的问题',
+    prompt: '修复以下问题，并补充测试：',
   },
   {
     name: '代码审查',
@@ -114,7 +113,7 @@ const suggestions = computed(() => [
     text: '检查代码中的潜在风险',
     prompt: '审查代码中的潜在问题，给出具体位置和修复建议',
   },
-])
+]
 let events: EventSource | undefined
 let current = '',
   timer = 0
@@ -126,6 +125,9 @@ function fail(e: unknown) {
 async function refresh() {
   try {
     data.value = await request<State>('state')
+    if (!task.value && !repo.value) {
+      selection.value = data.value.repos.length === 1 ? data.value.repos[0].id : ''
+    }
     online.value = true
   } catch (e) {
     online.value = false
@@ -188,10 +190,13 @@ async function send(action = '') {
   if (busy.value) return
   const text = input.value.trim()
   if (!action && !text) return
+  if (!task.value && !repo.value) {
+    modal('repos')
+    return
+  }
   if (
     !task.value &&
     !data.value.model &&
-    selection.value !== 'demo' &&
     engine.value === 'local' &&
     /^(修复|审查|修改|创建|新增|编写|实现)/.test(text)
   ) {
@@ -219,7 +224,9 @@ async function send(action = '') {
   }
 }
 function choose(id: string) {
+  const draft = task.value ? '' : input.value
   reset()
+  input.value = draft
   selection.value = id
 }
 function modal(key: string) {
@@ -304,13 +311,11 @@ function shortcut(e: KeyboardEvent) {
 }
 function suggest(prompt: string) {
   input.value = prompt
-  if (
-    !data.value.model &&
-    selection.value !== 'demo' &&
-    engine.value === 'local' &&
-    !prompt.startsWith('分析')
-  )
-    modal('settings')
+  if (!repo.value) {
+    modal('repos')
+    return
+  }
+  if (!data.value.model && engine.value === 'local' && !prompt.startsWith('分析')) modal('settings')
   else editor.value?.focus()
 }
 function toggle(value: string) {
@@ -393,7 +398,9 @@ onUnmounted(() => {
         <div class="wrap">
           <div class="metadata">
             <FolderGit2 />{{ repo?.name }} <GitBranch />{{ repo?.branch
-            }}<span class="right"
+            }}<span v-if="task.revision" :title="`.lite/workspaces/${task.workspace}`"
+              >工作区 {{ task.revision.slice(0, 8) }}</span
+            ><span class="right"
               >{{ task.tokens.toLocaleString() }} / {{ data.budget.toLocaleString() }} tokens</span
             >
           </div>
@@ -417,6 +424,13 @@ onUnmounted(() => {
                 <span v-if="entry.kind === 'plan'">实施方案 · V{{ entry.version }}</span>
               </div>
               <div class="markdown" v-html="md.render(entry.text)"></div>
+              <p
+                class="approval-note"
+                v-if="entry.kind === 'plan' && waiting && task.version === entry.version"
+              >
+                批准后将在独立 Git
+                工作区修改代码并运行隔离测试。测试日志可能发送给当前模型，自动修复最多两次。
+              </p>
               <div
                 class="actions"
                 v-if="entry.kind === 'plan' && waiting && task.version === entry.version"
@@ -430,10 +444,21 @@ onUnmounted(() => {
             </article>
           </template>
           <div v-if="exhausted" class="info">
-            当前任务已用完预算。新任务从同一仓库的原始快照开始，保留本次提问，不继承历史用量或改动。
+            当前任务已用完预算。新任务从同一仓库的导入版本开始，保留本次提问，不继承历史用量或改动。
             <button class="outline review" @click="startAgain"><RotateCw />带着问题新建任务</button>
           </div>
           <div class="step" v-if="running"><LoaderCircle class="spin" />执行中…</div>
+          <div
+            v-if="task.status === 'needs_fix' || task.status === 'unverified'"
+            class="verification-note"
+          >
+            {{
+              task.status === 'needs_fix'
+                ? '测试未通过，请查看日志并继续修复。'
+                : '变更尚未验证，请检查测试环境与日志。'
+            }}
+            变更已保存在独立工作区。
+          </div>
           <button v-if="task.diff" class="change" @click="modal('diff')">
             <FileDiff />{{ task.diff.split('diff --git ').length - 1 }} 个文件有变更
             <span>{{ task.verification }}</span><ChevronRight class="right" />
@@ -479,9 +504,15 @@ onUnmounted(() => {
             ></textarea>
             <div class="bar" @click.stop>
               <div class="picker">
-                <button class="repo" :disabled="!!task" @click="toggle('repo')">
-                  <FolderGit2 /><span class="ellipsis">{{ repo?.name || '选择仓库' }}</span
-                  ><ChevronDown v-if="!task" class="mini" />
+                <button
+                  class="repo"
+                  :disabled="!!task"
+                  @click="data.repos.length ? toggle('repo') : modal('repos')"
+                >
+                  <FolderGit2 /><span class="ellipsis">{{
+                    repo?.name || (data.repos.length ? '选择仓库' : '导入仓库')
+                  }}</span
+                  ><ChevronDown v-if="!task && data.repos.length" class="mini" />
                 </button>
                 <div class="popup" v-if="menu === 'repo'">
                   <small>选择仓库</small>
@@ -492,7 +523,7 @@ onUnmounted(() => {
                   <button class="accent" @click="modal('repos')"><Plus />导入仓库</button>
                 </div>
               </div>
-              <span class="branch"><GitBranch />{{ repo?.branch }}</span>
+              <span v-if="repo" class="branch"><GitBranch />{{ repo.branch }}</span>
               <div class="picker right">
                 <button :disabled="!!task" @click="toggle('engine')">
                   <Cpu /><span class="ellipsis">{{
@@ -545,7 +576,7 @@ onUnmounted(() => {
           <div class="list">
             <button v-for="r in data.repos" :key="r.id" @click="choose(r.id)">
               <FolderGit2 /><span class="ellipsis">{{ r.name }}</span
-              ><small>{{ r.id === 'demo' ? '内置示例' : r.branch }}</small
+              ><small>{{ r.branch }}</small
               ><ChevronRight class="right" />
             </button>
           </div>
@@ -564,7 +595,7 @@ onUnmounted(() => {
             选择了 {{ Object.keys(local.files).length }} 个文本文件，跳过
             {{ local.skipped }} 个文件。
           </p>
-          <p>只导入文本快照。请先移除密钥等敏感内容。修改仅保存在任务副本中。</p>
+          <p>仅将文本文件导入本地 Git 仓库。请先移除密钥等敏感内容。修改在独立工作区进行。</p>
           <button
             class="primary block"
             :disabled="loading || (!source && !local)"
@@ -648,20 +679,27 @@ onUnmounted(() => {
         </template>
         <template v-if="dialog === 'guide'">
           <h2>使用指南</h2>
-          <h3>01　从示例开始</h3>
+          <h3>01　导入仓库</h3>
           <p>
-            选择 tiny-cart
-            和本地模式，点击「修复问题」后发送。内置示例使用固定规则，只演示数量校验。按 Enter
-            发送，Shift + Enter 换行。
+            在「我的仓库」中选择本地文件夹，或粘贴公开仓库地址。使用本地模式查看仓库概览，或选择模型分析和修改代码。按
+            Enter 发送，Shift + Enter 换行。
           </p>
           <h3>02　确认实施方案</h3>
           <p>
-            发送修改意见即可生成新版方案。点击「批准并执行」后才会编辑任务副本。示例运行内置测试，外部项目使用
-            Docker 运行 Python unittest。
+            点击「批准并执行」后，助手会在独立 Git
+            工作区编辑代码，运行隔离测试，并根据失败日志最多修复两次。Python 支持 Docker 或
+            WASI，Node.js 需要 Docker。
+          </p>
+          <p>
+            本机检测到的运行时：{{
+              [data.docker && 'Docker CLI', data.wasi && 'Python WASI']
+                .filter(Boolean)
+                .join('、') || '无，修改将标记为未验证'
+            }}
           </p>
           <h3>03　查看变更</h3>
           <p>
-            点击「查看变更」检查代码差异并下载补丁。新任务从原始快照开始，继续当前任务则保留变更。
+            点击「查看变更」检查代码差异并下载补丁。新任务从导入版本开始，继续当前任务则保留变更。
           </p>
           <button class="primary block" @click="modal('repos')">选择仓库</button>
         </template>

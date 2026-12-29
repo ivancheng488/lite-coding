@@ -2,6 +2,7 @@
 
 from functools import partial
 
+from ..verify import COMMANDS
 from .filesystem import create, edit, read
 from .review import report_finding
 from .search import list_files, search
@@ -24,7 +25,7 @@ def schema(name, description, /, **params):
 
 
 class ToolRegistry:
-    def __init__(self, files, base, emit, *, intent, approved):
+    def __init__(self, files, base, emit, *, intent, approved, checks=None):
         self.schemas = []
         self._handlers = {}
         self._register(
@@ -71,6 +72,19 @@ class ToolRegistry:
                 path="string",
                 content="string",
             )
+
+            if checks is not None:
+                self._register("git_status", files.pending_status, "List changes from this approval")
+                self._register("git_diff", files.pending_diff, "Inspect the diff from this approval")
+                self._register(
+                    "run_tests", checks.run_tests, "Run detected tests in an isolated environment"
+                )
+                self._register(
+                    "run_command",
+                    checks.run_command,
+                    "Run exactly one sandboxed command from: " + ", ".join(COMMANDS),
+                    command="string",
+                )
 
     def _register(self, name, handler, description, /, **params):
         self.schemas.append(schema(name, description, **params))

@@ -30,7 +30,7 @@ def test_loop_pairs_tool_outputs_with_calls_without_http():
             assert max_tokens == 85
             return Reply({"content": "src/main.py"}, {"total_tokens": 10})
 
-    files = {"src/main.py": "print('hello')", "README.md": "demo"}
+    files = {"src/main.py": "print('hello')", "README.md": "Usage"}
     task = {"intent": "qa", "request": "哪里打印了 hello？", "tokens": 0}
     answer = asyncio.run(
         generate(
