@@ -79,15 +79,16 @@ const statuses: Record<string, string> = {
 }
 const running = computed(() => task.value?.status === 'running')
 const waiting = computed(() => task.value?.status === 'waiting')
-const exhausted = computed(
+const remaining = computed(() => Math.max(0, data.value.budget - (task.value?.tokens ?? 0)))
+const lowBudget = computed(
   () =>
     task.value?.engine === 'model' &&
-    task.value.tokens >= data.value.budget &&
     !running.value &&
-    !waiting.value,
+    remaining.value <= Math.min(12000, data.value.budget / 4),
 )
+const exhausted = computed(() => lowBudget.value && !remaining.value)
 function startAgain() {
-  const prompt = task.value?.request || ''
+  const prompt = input.value.trim() || task.value?.request || ''
   reset()
   input.value = prompt
 }
@@ -170,7 +171,11 @@ async function openTask(id: string) {
       stream.onmessage = (e) => {
         if (task.value?.id !== id) return
         const entry = JSON.parse(e.data)
-        if (entry.id > (task.value.events.at(-1)?.id || 0)) task.value.events.push(entry)
+        if (entry.id <= (task.value.events.at(-1)?.id || 0)) return
+        task.value.events.push(entry)
+        if (entry.kind === 'usage' && typeof entry.total_tokens === 'number') {
+          task.value.tokens = entry.total_tokens
+        }
         scroll()
       }
       stream.addEventListener('end', () => {
@@ -401,7 +406,8 @@ onUnmounted(() => {
             }}<span v-if="task.revision" :title="`.lite/workspaces/${task.workspace}`"
               >工作区 {{ task.revision.slice(0, 8) }}</span
             ><span class="right"
-              >{{ task.tokens.toLocaleString() }} / {{ data.budget.toLocaleString() }} tokens</span
+              >累计 {{ task.tokens.toLocaleString() }} /
+              {{ data.budget.toLocaleString() }} tokens</span
             >
           </div>
           <template v-for="entry in task.events" :key="entry.id">
@@ -440,7 +446,11 @@ onUnmounted(() => {
                 class="actions"
                 v-if="entry.kind === 'plan' && waiting && task.version === entry.version"
               >
-                <button class="primary" :disabled="busy || !!input.trim()" @click="send('approve')">
+                <button
+                  class="primary"
+                  :disabled="busy || exhausted || !!input.trim()"
+                  @click="send('approve')"
+                >
                   <Check />批准并执行
                 </button>
                 <button class="outline" @click="editor?.focus()">修改方案</button>
@@ -448,9 +458,11 @@ onUnmounted(() => {
               </div>
             </article>
           </template>
-          <div v-if="exhausted" class="info">
-            当前任务已用完预算。新任务从同一仓库的导入版本开始，保留本次提问，不继承历史用量或改动。
-            <button class="outline review" @click="startAgain"><RotateCw />带着问题新建任务</button>
+          <div v-if="lowBudget" class="info">
+            本任务累计已用 {{ task.tokens.toLocaleString() }} tokens，剩余
+            {{ remaining.toLocaleString() }} tokens，可能不足以完成开发。
+            新任务从同一仓库的导入版本开始，保留需求，原任务的记录和改动留在这里。
+            <button class="outline review" @click="startAgain"><RotateCw />带着需求新建任务</button>
           </div>
           <div class="step" v-if="running"><LoaderCircle class="spin" />执行中…</div>
           <div
@@ -589,7 +601,7 @@ onUnmounted(() => {
           <input
             v-model="source"
             @input="local = undefined"
-            placeholder="GitHub 或 Gitee 公开仓库 HTTPS 地址"
+            placeholder="GitHub 或 Gitee 仓库 HTTPS 地址"
           />
           <input v-if="source" v-model="branch" placeholder="分支名，留空使用默认分支" />
           <input type="file" hidden webkitdirectory multiple ref="folder" @change="pick" />
@@ -600,7 +612,8 @@ onUnmounted(() => {
             选择了 {{ Object.keys(local.files).length }} 个文本文件，跳过
             {{ local.skipped }} 个文件。
           </p>
-          <p>仅将文本文件导入本地 Git 仓库。请先移除密钥等敏感内容。修改在独立工作区进行。</p>
+          <p v-if="source">GitHub 私有仓库使用本机 GitHub CLI 登录。Gitee 仅支持公开仓库。</p>
+          <p>仓库保存在本机。请先移除密钥等敏感内容。修改在独立工作区进行。</p>
           <button
             class="primary block"
             :disabled="loading || (!source && !local)"
@@ -686,8 +699,9 @@ onUnmounted(() => {
           <h2>使用指南</h2>
           <h3>01　导入仓库</h3>
           <p>
-            在「我的仓库」中选择本地文件夹，或粘贴公开仓库地址。使用本地模式查看仓库概览，或选择模型分析和修改代码。按
-            Enter 发送，Shift + Enter 换行。
+            在「我的仓库」中选择本地文件夹，或粘贴仓库 HTTPS
+            地址。使用本地模式查看仓库概览，或选择模型分析和修改代码。按 Enter 发送，Shift + Enter
+            换行。
           </p>
           <h3>02　确认实施方案</h3>
           <p>

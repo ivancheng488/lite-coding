@@ -227,3 +227,23 @@ def test_mandatory_plan_never_silently_truncated():
     ctx = initial_context(task, {}, "approve", [], "", ignore)
     with pytest.raises(ValueError, match="完整请求"):
         request_payload(ctx, [], [], 60000, analysis=False, window=4000, emit=ignore)
+
+
+@pytest.mark.parametrize("spent", [57287, 58094])
+def test_low_budget_planning_does_not_enter_an_unaffordable_tool_loop(spent):
+    class Model:
+        name = "scripted"
+
+        async def complete(self, *, messages, max_tokens, tools=None):
+            assert not tools
+            assert "需要支持删除任务功能" in messages[1]["content"]
+            assert size(messages) + max_tokens + FRAMING <= 60000 - spent
+            return Reply({"content": "方案"}, {"total_tokens": 807})
+
+    files = {f"backend/module_{n}.py": "" for n in range(49)}
+    task = {"intent": "code", "request": "需要支持删除任务功能", "tokens": spent}
+    assert (
+        asyncio.run(generate(task, files, "follow", [], files, model=Model(), limit=60000, emit=ignore))
+        == "方案"
+    )
+    assert task["tokens"] == spent + 807

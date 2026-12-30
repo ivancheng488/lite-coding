@@ -2,6 +2,8 @@
 
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import tempfile
 from collections.abc import Mapping
@@ -11,7 +13,31 @@ from uuid import uuid4
 from .workspace import allowed, validate, validate_remote
 
 
-def git(cwd, *args, data=None):
+def clone_error(exc, github):
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "克隆超时，请检查网络或稍后重试"
+    error = (exc.stderr or b"").lower()
+    if b"remote branch" in error:
+        return "找不到指定分支，请检查拼写或留空使用默认分支"
+    if any(
+        marker in error
+        for marker in (
+            b"could not read username",
+            b"terminal prompts disabled",
+            b"authentication failed",
+            b"repository not found",
+            b"error: 401",
+            b"error: 403",
+            b"error: 404",
+        )
+    ):
+        if github:
+            return "GitHub 仓库不存在或没有读取权限。请核对地址，私有仓库请在本机使用 gh auth login 登录有权限的账号。"
+        return "请检查地址，Gitee 仅支持公开仓库"
+    return "克隆失败，请检查网络、仓库地址和本地磁盘空间"
+
+
+def git(cwd, *args, data=None, github=False):
     env = {
         "PATH": os.environ["PATH"],
         "GIT_CONFIG_NOSYSTEM": "1",
@@ -21,6 +47,24 @@ def git(cwd, *args, data=None):
         "GIT_LITERAL_PATHSPECS": "1",
         "LC_ALL": "C",
     }
+    options = []
+    if github:
+        # Git only invokes this helper on a GitHub authentication challenge.
+        # Keep it out of .git/config and never put a token in the URL or arguments.
+        local = Path(__file__).resolve().parents[1] / ".lite" / "bin"
+        cli = shutil.which("gh") or shutil.which("gh", path=str(local))
+        if cli:
+            options = [
+                "-c",
+                f"credential.https://github.com.helper=!{shlex.quote(str(Path(cli).absolute()))} auth git-credential",
+            ]
+            config = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "gh"
+            env.update(
+                GH_CONFIG_DIR=os.getenv("GH_CONFIG_DIR") or str(config),
+                XDG_STATE_HOME=os.getenv("XDG_STATE_HOME") or str(Path.home() / ".local/state"),
+                GH_PROMPT_DISABLED="1",
+                GH_NO_UPDATE_NOTIFIER="1",
+            )
     try:
         return subprocess.run(
             [
@@ -35,6 +79,7 @@ def git(cwd, *args, data=None):
                 "user.email=local@lite.invalid",
                 "-c",
                 "http.followRedirects=false",
+                *options,
                 *args,
             ],
             cwd=cwd,
@@ -45,6 +90,10 @@ def git(cwd, *args, data=None):
             timeout=90,
         ).stdout
     except (OSError, subprocess.SubprocessError) as exc:
+        if args[0] == "clone" and isinstance(
+            exc, (subprocess.CalledProcessError, subprocess.TimeoutExpired)
+        ):
+            raise ValueError(clone_error(exc, github)) from None
         raise ValueError(f"Git 操作失败（{args[0]}），请检查工作区、磁盘和 Git 环境") from exc
 
 
@@ -237,6 +286,7 @@ class Workspaces:
                 "--",
                 url,
                 str(root),
+                github=url.startswith("https://github.com/"),
             )
             branch = git(root, "rev-parse", "--abbrev-ref", "HEAD").decode().strip()
             configure(root)

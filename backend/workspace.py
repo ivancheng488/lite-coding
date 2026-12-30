@@ -40,6 +40,8 @@ def validate(files):
 
 def validate_remote(url, branch):
     if not re.fullmatch(r"https://(github\.com|gitee\.com)/[\w.-]+/[\w.-]+", url):
-        raise ValueError("请输入 GitHub 或 Gitee 的公开 HTTPS 仓库地址")
+        raise ValueError("请输入 GitHub 或 Gitee 的 HTTPS 仓库地址，不要在地址中填写密钥")
+    if any(part in (".", "..") for part in url.split("/")[-2:]):
+        raise ValueError("仓库路径无效")
     if branch and not re.fullmatch(r"[\w][\w./-]{0,150}", branch):
         raise ValueError("分支名无效")

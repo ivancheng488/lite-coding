@@ -1,11 +1,12 @@
 """Keep the per-request context window distinct from cumulative provider billing."""
 
-from .compaction import Context, size
+from .compaction import Context, size, tool_digest
 from .prompt import SUMMARY_PROMPT
 
 MAX_OUTPUT = 4096
 MIN_OUTPUT = 512
 FRAMING = 256
+MAX_PLAN_READS = 3
 
 
 def remaining_tokens(task, limit):
@@ -20,7 +21,12 @@ def record_usage(task, usage, limit, emit):
         usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0)
     )
     task["tokens"] += count
-    emit("usage", f"{count} tokens" if count else "服务未报告用量", usage=usage)
+    emit(
+        "usage",
+        f"{count} tokens" if count else "服务未报告用量",
+        usage=usage,
+        total_tokens=task["tokens"],
+    )
     if task["tokens"] > limit:
         raise ValueError(f"任务累计用量 {task['tokens']:,} tokens，超出预算 {limit:,}，已停止执行。")
     if not count:
@@ -33,7 +39,9 @@ def fits_repair(context, tools, remaining, window):
     return minimum <= min(window, remaining - FRAMING - MIN_OUTPUT)
 
 
-def request_payload(context, turns, tools, remaining, *, analysis, window, emit):
+def request_payload(
+    context, turns, tools, remaining, *, analysis, window, emit, planning=False, repeated=False
+):
     # Serialized bytes are a conservative proxy. Only provider usage is billed.
     hard = min(window, remaining - FRAMING - MIN_OUTPUT)
     tool_cost = size(tools)
@@ -51,10 +59,30 @@ def request_payload(context, turns, tools, remaining, *, analysis, window, emit)
         turns = []
         minimum = size(context.messages("", []))
         tool_cost = 0
-    if minimum + tool_cost > hard:
-        raise ValueError(
-            "上下文窗口或剩余 Token 预算不足以保留完整请求、方案和工具定义，请缩短需求或新建任务。"
+    elif planning and (
+        repeated
+        or len(turns) >= MAX_PLAN_READS
+        or minimum + tool_cost + 256 > hard
+        or remaining < 2 * (MAX_OUTPUT + FRAMING) + minimum + tool_cost
+    ):
+        # Finish with evidence, without offering another read or exposing write tools.
+        final = True
+        emit("step", "结束只读调研，整理实施方案")
+        context = Context(
+            context.system + "根据现有证据直接给出方案，明确待核实的细节，不再调用工具。",
+            context.request,
+            tool_digest(turns, observation_bytes=3200) + context.sections,
         )
+        turns = []
+        minimum = size(context.messages("", []))
+        tool_cost = 0
+    required = minimum + tool_cost + (256 if turns else 0)
+    if required > window:
+        raise ValueError(
+            f"单次上下文窗口为 {window:,} 字节，无法容纳完整请求、方案和工具定义，请调整 LITE_CONTEXT_BYTES。"
+        )
+    if required > hard:
+        raise ValueError(f"本任务剩余 {remaining:,} tokens，预算不足以继续。可带着当前需求新建任务。")
 
     # As the task budget shrinks, prefer leaving enough for subsequent reasoning and verification.
     target = min(hard, max(6000, remaining // 3, minimum + tool_cost + 2048))

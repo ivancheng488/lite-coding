@@ -630,3 +630,53 @@ def test_repair_budget_preflight_keeps_last_failed_diff(tmp_path, monkeypatch):
     )
     assert len(requests) == 3 and data["tokens"] == 59700
     assert data["status"] == "needs_fix" and "+value = 1" in data["diff"]
+
+
+def test_identity_then_feature_request_reaches_approval_and_edit(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITE_MODEL", "test-coder")
+    monkeypatch.setenv("LITE_BASE_URL", "http://localhost:1234/v1")
+    monkeypatch.setenv("LITE_TOKEN_BUDGET", "60000")
+    prompts = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        prompts.append(body)
+        tools = {tool["function"]["name"] for tool in body.get("tools", [])}
+        if "edit" in tools and body["messages"][-1]["role"] == "tool":
+            message = {"content": "已修改"}
+        elif tools:
+            name = "edit" if "edit" in tools else "read"
+            args = {"path": "app.py"}
+            if name == "edit":
+                args.update(before="return text", after="return text.strip()")
+            else:
+                args.update(line=1)
+            fn = {"name": name, "arguments": json.dumps(args)}
+            message = {"tool_calls": [{"id": str(len(prompts)), "type": "function", "function": fn}]}
+        else:
+            message = {"content": "根据 app.py 制定方案"}
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"role": "assistant", **message}}],
+                "usage": {"total_tokens": 1800},
+            },
+        )
+
+    with TestClient(create_app(tmp_path, transport=httpx.MockTransport(respond))) as client:
+        path = start(client, "你是谁", engine="model")
+        intro = finish(client, path)
+        assert intro["status"] == "done" and intro["tokens"] == 0 and not prompts
+        assert "Lite Coding" in intro["events"][-1]["text"]
+        client.post(
+            path, json={"action": "follow", "text": "需要支持删除任务功能", "version": 0}
+        ).raise_for_status()
+        plan = finish(client, path)
+        assert plan["status"] == "waiting" and not plan["diff"]
+        assert len(prompts) <= 4 and "tools" not in prompts[-1]
+        assert "需要支持删除任务功能" in str(prompts[-1]) and "def normalize" in str(prompts[-1])
+        assert sum(e["kind"] == "tool" for e in plan["events"]) == 1
+        client.post(path, json={"action": "approve", "version": 1}).raise_for_status()
+        result = finish(client, path)
+        assert "+    return text.strip()" in result["diff"]
+        assert result["tokens"] == len(prompts) * 1800

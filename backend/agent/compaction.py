@@ -54,7 +54,7 @@ def pack(parts, space):
     return "".join(selected)
 
 
-def tool_digest(turns):
+def tool_digest(turns, *, observation_bytes=320):
     """Retain outcomes and evidence, never old reasoning or full write arguments."""
     changes, observations = {}, {}
     latest_test = ""
@@ -84,7 +84,7 @@ def tool_digest(turns):
                 changes[label + " feedback"] = label + " · " + excerpt(text, 360)
             else:
                 observations.pop(label, None)
-                observations[label] = label + " · " + excerpt(text, 320)
+                observations[label] = label + " · " + excerpt(text, observation_bytes)
     parts = ["\n历史测试记录（可能已过时）\n" + latest_test] if latest_test else []
     if changes:
         parts.append("\n历史操作与验证（以当前工作区为准）\n" + "\n".join(changes.values()))

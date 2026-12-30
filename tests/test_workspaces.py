@@ -144,3 +144,45 @@ def test_timeout_is_bounded_and_reported(monkeypatch):
     monkeypatch.setattr("backend.verify.TIMEOUT", 0.1)
     status, log = asyncio.run(execute([sys.executable, "-I", "-c", "import time; time.sleep(20)"]))
     assert status == "超时" and "0.1" in log
+
+
+@pytest.mark.parametrize(
+    "host,cli,stderr,message",
+    [
+        ("github.com", "/opt/Git Hub/gh", b"Authentication failed", "读取权限"),
+        ("github.com", None, b"could not read Username: terminal prompts disabled", "gh auth login"),
+        ("gitee.com", "/opt/gh", b"could not read Username", "公开仓库"),
+        ("github.com", None, b"Remote branch typo not found in upstream origin", "分支"),
+        ("github.com", None, b"Could not resolve host: github.com", "网络"),
+    ],
+)
+def test_remote_import_auth_and_errors(tmp_path, monkeypatch, host, cli, stderr, message):
+    import shutil
+    import subprocess
+
+    from backend.git_workspace import Workspaces
+
+    def clone(cmd, *, env, **kwargs):
+        prefix = cmd[: cmd.index("clone")]
+        assert "http.followRedirects=false" in prefix
+        assert env["GIT_TERMINAL_PROMPT"] == "0"
+        assert "GH_TOKEN" not in env and "GITHUB_TOKEN" not in env
+        helpers = [arg for arg in cmd if "git-credential" in arg]
+        if host == "github.com" and cli:
+            assert helpers == [
+                "credential.https://github.com.helper=!'/opt/Git Hub/gh' auth git-credential"
+            ]
+            assert helpers[0] in prefix
+            assert env["GH_CONFIG_DIR"]
+        else:
+            assert not helpers and "GH_CONFIG_DIR" not in env
+        raise subprocess.CalledProcessError(128, cmd, stderr=stderr + b" sensitive-details")
+
+    monkeypatch.setenv("GH_TOKEN", "fixture")
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture")
+    monkeypatch.setattr(shutil, "which", lambda *args, **kwargs: cli)
+    monkeypatch.setattr(subprocess, "run", clone)
+    with pytest.raises(ValueError, match=message) as error:
+        Workspaces(tmp_path).import_remote("repo", f"https://{host}/owner/project", "typo")
+    assert "sensitive-details" not in str(error.value)
+    assert not list((tmp_path / "repos").iterdir())

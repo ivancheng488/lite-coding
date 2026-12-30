@@ -151,6 +151,9 @@ class TaskRuntime:
                     await asyncio.to_thread(store.workspaces.retire, task["repo"], previous)
 
     async def _execute(self, task, files, action, config, emit):
+        if task["intent"] == "identity":
+            mode = "当前使用 " + task["model"] if task["engine"] == "model" else "当前为本地模式"
+            return f"我是 Lite Coding，你的编程助手。{mode}。可以查看仓库结构，也可以在模型模式下制定方案，待你批准后修改代码。"
         if task["intent"] == "sync":
             return await self._sync(task, emit)
         if task["engine"] == "model" and task["intent"] != "inspect":

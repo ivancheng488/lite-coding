@@ -2,6 +2,10 @@ import re
 
 
 def classify(text):
+    if re.fullmatch(
+        r"(?:你好[，, ]*)?(?:你是谁|你是什么模型|你能做什么|介绍一下你自己)[?？。！!]*", text.strip()
+    ):
+        return "identity"
     for kind, terms in [
         ("sync", r"^(同步仓库|同步代码|sync)$"),
         ("inspect", r"^(查看文件|文件列表|查看工作区|inspect)$"),
