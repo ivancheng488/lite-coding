@@ -6,6 +6,7 @@ export type Task = Summary & {
   version: number
   diff: string
   intent: string
+  can_resume: boolean
   request: string
   tokens: number
   engine: string
@@ -19,7 +20,6 @@ export type State = {
   tasks: Summary[]
   model: string
   docker: boolean
-  wasi: boolean
 }
 
 export async function request<T>(url: string, body?: unknown): Promise<T> {

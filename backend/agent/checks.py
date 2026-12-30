@@ -52,7 +52,7 @@ class Checks:
         state, log = await self.command(command)
         return state + "\n" + log
 
-    async def feedback(self, task, *, can_retry):
+    async def feedback(self, task):
         status, log = await self.run()
         task["verification"] = status
         if status not in (FAILED, TIMEOUT_STATUS):
@@ -62,9 +62,6 @@ class Checks:
             or self.last_failure == self.files.version
             or self.runs >= MAX_COMMANDS
         ):
-            return None
-        if not can_retry:
-            self.emit("step", "单次上下文窗口或剩余轮次不足以继续修复，保留当前变更供检查")
             return None
         self.repairs += 1
         self.last_failure = self.files.version

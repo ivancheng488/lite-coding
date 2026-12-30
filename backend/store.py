@@ -3,6 +3,7 @@ import sqlite3
 from contextlib import closing
 from uuid import uuid4
 
+from .agent.payload import has_tool_markup
 from .git_workspace import Workspaces, child
 from .workspace import validate
 
@@ -113,18 +114,31 @@ class Store:
             if url:
                 db.execute("INSERT INTO remotes VALUES (?,?)", (key, url))
 
-    def tasks(self):
-        summaries = (
-            json.loads(r[0]) for r in self.query("SELECT summary FROM tasks ORDER BY rowid DESC")
+    def _task_rows(self, *, key=None):
+        # Older releases could persist a malformed tool request as a completed answer.
+        # Project the corrected status without rewriting historical task data.
+        column = "summary" if key is None else "data"
+        where = "ORDER BY t.rowid DESC" if key is None else "WHERE t.id=?"
+        rows = self.query(
+            f"""SELECT t.{column}, (SELECT data FROM events WHERE task=t.id ORDER BY id DESC LIMIT 1)
+                FROM tasks t {where}""",
+            *(() if key is None else (key,)),
         )
-        return [row for row in summaries if row["repo"] != LEGACY_REPO_ID]
+        for raw, last in rows:
+            task = json.loads(raw)
+            if task["repo"] == LEGACY_REPO_ID:
+                continue
+            if task["status"] == "done" and last:
+                event = json.loads(last)
+                if event["kind"] == "answer" and has_tool_markup(event["text"]):
+                    task["status"] = "failed"
+            yield task
+
+    def tasks(self):
+        return list(self._task_rows())
 
     def get(self, key):
-        rows = self.query("SELECT data FROM tasks WHERE id=?", key)
-        if not rows:
-            return None
-        task = json.loads(rows[0][0])
-        return task if task["repo"] != LEGACY_REPO_ID else None
+        return next(self._task_rows(key=key), None)
 
     def snapshot(self, task):
         return self.workspaces.view(task)
@@ -148,9 +162,13 @@ class Store:
         )
 
     def events(self, key, after=0):
-        return [
+        events = [
             dict(id=r[0], **json.loads(r[1]))
             for r in self.query(
                 "SELECT id,data FROM events WHERE task=? AND id>? ORDER BY id", key, after
             )
         ]
+        for event in events:
+            if event["kind"] == "answer" and has_tool_markup(event["text"]):
+                event.update(kind="error", text="这次回复只返回了无效的工具指令。请重新发送原问题。")
+        return events

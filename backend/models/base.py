@@ -18,7 +18,7 @@ class Reply:
 class ChatModel(Protocol):
     name: str
 
-    async def complete(self, *, messages: list, max_tokens: int, tools=None) -> Reply: ...
+    async def complete(self, *, messages: list, tools=None) -> Reply: ...
 
 
 class ChatCompletionsModel:
@@ -29,8 +29,8 @@ class ChatCompletionsModel:
         self.endpoint = url + "/chat/completions"
         self.name = name
 
-    async def complete(self, *, messages, max_tokens, tools=None):
-        payload = {"model": self.name, "messages": messages, "max_tokens": max_tokens}
+    async def complete(self, *, messages, tools=None):
+        payload = {"model": self.name, "messages": messages}
         if tools is not None:
             payload["tools"] = tools
         response = await self.client.post(self.endpoint, json=payload)

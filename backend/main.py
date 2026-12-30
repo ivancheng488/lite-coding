@@ -14,12 +14,11 @@ from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .agent.events import stream_events
-from .agent.runtime import TaskError, TaskRuntime
+from .agent.runtime import TaskError, TaskRuntime, can_resume
 from .models import deepseek
 from .models.base import open_model
 from .models.config import config
 from .store import Store
-from .verify import wasi_available
 
 
 class ModelConfig(BaseModel):
@@ -43,7 +42,7 @@ class NewTask(BaseModel):
 
 
 class Action(BaseModel):
-    action: Literal["approve", "revise", "follow", "cancel"]
+    action: Literal["approve", "revise", "follow", "cancel", "resume"]
     version: int
     text: str = Field(default="", max_length=5000)
 
@@ -82,8 +81,12 @@ def create_app(root=Path(".lite"), transport=None):
     @app.get("/api/tasks/{key}")
     async def detail(key: str):
         task = runtime.get(key)
+        history = store.events(key)
         return dict(
-            **task, events=store.events(key), diff=await asyncio.to_thread(store.workspaces.diff, task)
+            **task,
+            events=history,
+            can_resume=can_resume(task, history),
+            diff=await asyncio.to_thread(store.workspaces.diff, task),
         )
 
     @app.get("/api/tasks/{key}/events")
@@ -131,7 +134,6 @@ def create_app(root=Path(".lite"), transport=None):
             "tasks": store.tasks(),
             "model": settings["model"] if settings["url"] else "",
             "docker": bool(shutil.which("docker")),
-            "wasi": wasi_available(),
         }
 
     @app.post("/api/repos")

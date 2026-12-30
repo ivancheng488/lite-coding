@@ -1,14 +1,23 @@
 """Separate pinned instructions from replaceable repository and conversation evidence."""
 
 import json
-import re
+from collections import Counter
+from dataclasses import dataclass
 
-from .compaction import DEFAULT_CONTEXT_BYTES, Context, excerpt
+from ..tools.filesystem import read
 from .overview import clip, overview
+from .payload import has_tool_markup
 from .prompt import system_prompt
 
 
-def history_digest(history, request, plan):
+@dataclass
+class Context:
+    system: str
+    request: str
+    sections: list
+
+
+def history_text(history, request, plan):
     """Rebuild from task events so follow-ups work after a restart, without hidden model state."""
     lines = []
     seen = {request, plan, ""}
@@ -23,8 +32,10 @@ def history_digest(history, request, plan):
                 skip_chat = False
             continue
         text = event["text"]
+        if kind in ("answer", "plan") and has_tool_markup(text):
+            continue
         if kind == "test":
-            text = "验证 " + event.get("status", "") + " " + excerpt(text, 480)
+            text = "验证 " + event.get("status", "") + " " + text
         elif kind in labels:
             if text in seen or (
                 kind == "user"
@@ -32,38 +43,61 @@ def history_digest(history, request, plan):
             ):
                 continue
             seen.add(text)
-            text = labels[kind] + " " + excerpt(text, 960)
+            text = labels[kind] + " " + text
         else:
             continue
         lines.append(text)
     if not lines:
         return ""
-    return "\n历史摘要（仅供参考）\n" + "\n".join(reversed(lines))
+    return "\n历史记录（仅供参考）\n" + "\n".join(reversed(lines))
 
 
-def diff_sections(diff, window):
-    if not diff:
-        return []
-    # Keep paths from the middle of long patches discoverable after excerpting.
-    if len(diff.encode()) <= window // 3:
-        return ["\n当前差异（节选）\n" + diff]
-    headers = re.findall(r"^diff --git .+$", diff, re.MULTILINE)
-    parts = []
-    if headers:
-        parts.append(f"\n变更清单（共 {len(headers)} 项）\n" + "\n".join(headers))
-    parts.append("\n当前差异（节选）\n" + excerpt(diff, window))
-    return parts
+def resume_source(history, files, version):
+    """Recover one hot range for the first request only, using the current checkout."""
+    resume = f"继续执行方案 V{version}"
+    events = iter(reversed(history))
+    current = next((e for e in events if e["kind"] == "user"), None)
+    if not current or current["text"] != resume:
+        return ""
+    ranges = Counter()
+    for event in events:
+        if event["kind"] in ("user", "plan"):
+            if event["kind"] != "user" or event["text"] not in (resume, f"批准方案 V{version}"):
+                return ""
+            break
+        if event["kind"] != "tool":
+            continue
+        if "read_path" in event:
+            ranges[event["read_path"], event["read_line"]] += 1
+        elif event["text"].startswith("read ") and event["text"].endswith(" 行起"):
+            # Older versions persisted only the display label of a successful read.
+            path, _, line = event["text"][5:-3].rpartition(" · 第 ")
+            if line.isdecimal() and len(line) <= 12:
+                ranges[path, int(line)] += 1
+    else:
+        return ""
+    for (path, line), hits in ranges.most_common():
+        if hits < 2:
+            break
+        if path not in files:
+            continue
+        try:
+            source = read(files, path, line)
+        except (ValueError, KeyError, OSError):
+            continue
+        return f"\n上次执行重复读取 {path} 第 {line} 行起共 {hits} 次。以下为当前工作区源码，按需补查缺失范围。\n{source}\n"
+    return ""
 
 
-def initial_context(task, files, action, history, diff, emit, window=DEFAULT_CONTEXT_BYTES):
+def initial_context(task, files, action, history, diff, emit):
     writable = action == "approve"
     request = "当前请求\n" + task["request"]
     plan = task["plan"] if writable or action == "revise" else ""
     if plan:
         request += ("\n批准的方案\n" if writable else "\n待修订方案\n") + plan
-    sections = diff_sections(diff, window)
+    sections = ["\n当前差异\n" + diff] if diff else []
     if task["intent"] != "review":
-        sections.append(excerpt(history_digest(history, task["request"], plan), window))
+        sections.append(history_text(history, task["request"], plan))
     if task["intent"] == "analysis":
         emit("step", "在本地整理目录、依赖和源码声明")
         sections.append("\n" + overview(files))
@@ -92,4 +126,4 @@ class AnalysisEvidence:
         self.remaining -= len(excerpt.encode())
         self.seen.add(signature)
         emit("tool", label)
-        return label + "\n" + excerpt + ("\n[节选]" if excerpt != value else "")
+        return excerpt + ("\n[节选]" if excerpt != value else "")

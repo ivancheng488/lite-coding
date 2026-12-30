@@ -5,7 +5,7 @@ import pytest
 
 from backend.git_workspace import git
 from backend.store import Store
-from backend.verify import NODE, PYTHON, docker_args, verify, wasi_available
+from backend.verify import NODE, PYTHON, SKIPPED, docker_args, verify
 
 
 def test_worktrees_are_independent_and_discard_is_local(tmp_path):
@@ -84,21 +84,30 @@ def test_command_allowlist_and_docker_restrictions(tmp_path):
     assert "--user=65534:65534" in cmd and cmd[-2:] == ["node", "--test"]
 
 
-@pytest.mark.skipif(not wasi_available(), reason="optional WASI guest missing")
-def test_wasi_isolation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("command", [PYTHON, NODE])
+def test_missing_docker_skips_without_export_or_execution(monkeypatch, command):
+    from unittest.mock import AsyncMock
+
+    runner = AsyncMock()
     monkeypatch.setattr("backend.verify.shutil.which", lambda name: None)
+    monkeypatch.setattr("backend.verify.execute", runner)
+    status, log = asyncio.run(verify({}, command))
+    assert status == SKIPPED and "Docker" in log
+    runner.assert_not_awaited()
+
+
+def test_missing_image_does_not_fall_back_to_host(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
     store = Store(tmp_path)
-    source = """import os, unittest
-class Guest(unittest.TestCase):
-    def test_boundaries(self):
-        self.assertNotIn("PATH", os.environ)
-        for path in ("/etc/passwd", "/repo/.git", "/repo/../.env"):
-            self.assertRaises(OSError, open, path)
-        self.assertRaises(OSError, open, "/repo/test_guest.py", "w")
-"""
-    store.add_repo("repo", "test", "main", {"test_guest.py": source}, "")
+    store.add_repo("repo", "test", "main", {"test_app.py": "pass"}, "")
+    runner = AsyncMock(return_value=(SKIPPED, "missing image"))
+    monkeypatch.setattr("backend.verify.shutil.which", lambda name: "/bin/docker")
+    monkeypatch.setattr("backend.verify.execute", runner)
     status, log = asyncio.run(verify(store.files("repo"), PYTHON))
-    assert status == "测试通过", log
+    assert status == SKIPPED and "missing image" in log
+    runner.assert_awaited_once()
+    assert "python:3.12-slim" in runner.await_args.args[0]
 
 
 def test_remote_checkout_and_sync_preserve_history(tmp_path, monkeypatch):

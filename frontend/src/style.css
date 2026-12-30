@@ -221,6 +221,7 @@ i {
   background: #fff6e6;
 }
 .unverified,
+.paused,
 .waiting {
   background: #edaa43;
 }

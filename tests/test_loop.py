@@ -2,7 +2,6 @@ import asyncio
 import json
 
 from backend.agent.loop import generate
-from backend.agent.payload import MAX_OUTPUT
 from backend.models.base import Reply
 
 
@@ -10,7 +9,7 @@ def test_loop_pairs_tool_outputs_with_calls_without_http():
     class Model:
         name = "scripted"
 
-        async def complete(self, *, messages, tools, max_tokens):
+        async def complete(self, *, messages, tools):
             if len(messages) == 2:
                 assert {t["function"]["name"] for t in tools} == {"list_files", "search", "read"}
                 calls = [
@@ -28,7 +27,6 @@ def test_loop_pairs_tool_outputs_with_calls_without_http():
                 {"role": "tool", "tool_call_id": "a", "content": "src/main.py"},
                 {"role": "tool", "tool_call_id": "b", "content": "src/main.py:1: print('hello')"},
             ]
-            assert max_tokens == MAX_OUTPUT
             return Reply({"content": "src/main.py"}, {"total_tokens": 10})
 
     files = {"src/main.py": "print('hello')", "README.md": "Usage"}

@@ -1,19 +1,15 @@
 """Run fixed commands on an exported, read-only tree. Never execute project code on the host."""
 
 import asyncio
-import importlib.util
 import json
 import os
 import shutil
-import sys
 import tempfile
 from pathlib import Path
 from uuid import uuid4
 
 from .git_workspace import checked_path
-from .wasi_runtime import DIGEST
 
-GUEST = Path(__file__).resolve().parents[1] / ".lite" / "wasi" / DIGEST
 PYTHON = "python -m unittest discover -v"
 NODE = "node --test"
 NPM = "npm test"
@@ -27,10 +23,6 @@ PASSED = "测试通过"
 FAILED = "测试失败"
 SKIPPED = "未运行"
 TIMEOUT_STATUS = "超时"
-
-
-def wasi_available():
-    return (GUEST / "python.wasm").is_file() and importlib.util.find_spec("wasmtime") is not None
 
 
 def suites(files):
@@ -90,7 +82,7 @@ def export(files, work):
 
 
 async def execute(argv, container=None):
-    # Never pass project credentials to the runner. WASI explicitly configures its guest environment.
+    # Never pass project credentials to the runner.
     env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "LANG") if k in os.environ}
     proc = await asyncio.create_subprocess_exec(
         *argv,
@@ -144,10 +136,8 @@ async def execute(argv, container=None):
 async def verify(files, command):
     if command not in COMMANDS:
         raise ValueError("不支持该命令")
-    docker = shutil.which("docker")
-    wasi = command == PYTHON and wasi_available()
-    if not docker and not wasi:
-        return SKIPPED, "没有可用的隔离运行时，请准备 Docker 镜像或 Python WASI"
+    if not shutil.which("docker"):
+        return SKIPPED, "未检测到 Docker，已跳过隔离测试。"
     try:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp) / "repo"
@@ -157,15 +147,8 @@ async def verify(files, command):
             except asyncio.CancelledError:
                 await copying
                 raise
-            if docker:
-                name = "lite-" + uuid4().hex
-                status, log = await execute(docker_args(work, name, command), name)
-                if not wasi or status != SKIPPED:
-                    return status, "Docker · " + command + "\n" + log
-            runner = Path(__file__).with_name("wasi_runner.py")
-            status, log = await execute([sys.executable, "-I", str(runner), str(GUEST), str(work)])
-            if "Ran " not in log and status != TIMEOUT_STATUS:
-                status = SKIPPED
-            return status, "WASI · " + command + "\n" + log
+            name = "lite-" + uuid4().hex
+            status, log = await execute(docker_args(work, name, command), name)
+            return status, "Docker · " + command + "\n" + log
     except OSError:
         return SKIPPED, "准备隔离执行环境失败，请检查文件路径、磁盘和运行时"

@@ -35,7 +35,7 @@ import { request, readFolder, type State, type Task } from './api'
 
 const md = new MarkdownIt({ html: false, linkify: false, breaks: true })
 md.disable(['image', 'link', 'autolink'])
-const data = ref<State>({ tasks: [], repos: [], model: '', docker: false, wasi: false })
+const data = ref<State>({ tasks: [], repos: [], model: '', docker: false })
 const selection = ref(''),
   engine = ref('local'),
   input = ref(''),
@@ -71,6 +71,7 @@ const filtered = computed(() =>
 const statuses: Record<string, string> = {
   waiting: '待审批',
   running: '执行中',
+  paused: '已暂停',
   done: '已完成',
   needs_fix: '待修复',
   unverified: '未验证',
@@ -463,6 +464,20 @@ onUnmounted(() => {
               </div>
             </article>
           </template>
+          <div v-if="task.can_resume" class="verification-note">
+            <p>
+              {{
+                task.status === 'paused'
+                  ? '继续时会保留已保存的改动，按原方案执行。'
+                  : '上次执行因工具调用限制停止，可以直接重试已批准的方案。'
+              }}
+            </p>
+            <button class="primary" :disabled="busy || !!input.trim()" @click="send('resume')">
+              <RotateCw />{{ task.status === 'paused' ? '继续执行' : '重试' }}方案 V{{
+                task.version
+              }}
+            </button>
+          </div>
           <div class="step" v-if="running"><LoaderCircle class="spin" />执行中…</div>
           <div
             v-if="task.status === 'needs_fix' || task.status === 'unverified'"
@@ -710,15 +725,14 @@ onUnmounted(() => {
           </p>
           <h3>02　确认实施方案</h3>
           <p>
-            点击「批准并执行」后，助手会在独立 Git
-            工作区编辑代码，运行隔离测试，并根据失败日志最多修复两次。Python 支持 Docker 或
-            WASI，Node.js 需要 Docker。
+            点击「批准并执行」后，助手会在独立 Git 工作区编辑代码，通过 Docker 运行 Python 和
+            Node.js 测试，并根据失败日志最多修复两次。
           </p>
           <p>
-            本机检测到的运行时：{{
-              [data.docker && 'Docker CLI', data.wasi && 'Python WASI']
-                .filter(Boolean)
-                .join('、') || '无，修改将标记为未验证'
+            {{
+              data.docker
+                ? '已检测到 Docker CLI。运行测试需要启动 Docker 并准备对应镜像。'
+                : '未检测到 Docker。测试将跳过，修改会标记为未验证。'
             }}
           </p>
           <h3>03　查看变更</h3>

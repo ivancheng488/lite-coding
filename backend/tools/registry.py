@@ -8,7 +8,7 @@ from .review import report_finding
 from .search import list_files, search
 
 
-def schema(name, description, /, **params):
+def schema(name, description, /, *, optional=(), **params):
     return {
         "type": "function",
         "function": {
@@ -17,7 +17,7 @@ def schema(name, description, /, **params):
             "parameters": {
                 "type": "object",
                 "properties": {key: {"type": kind} for key, kind in params.items()},
-                "required": list(params),
+                "required": [key for key in params if key not in optional],
                 "additionalProperties": False,
             },
         },
@@ -38,9 +38,11 @@ class ToolRegistry:
         self._register(
             "read",
             partial(read, files),
-            "Read 100 lines starting at line 1 or later",
+            "Read a range from 1-based line. Optional positive limit (default and maximum 100 lines). Use the returned next line to continue.",
             path="string",
             line="integer",
+            limit="integer",
+            optional=("limit",),
         )
         self._register(
             "search", partial(search, files), "Find literal text, at most 40 matches", text="string"

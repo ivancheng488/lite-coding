@@ -10,13 +10,46 @@ from uuid import uuid4
 from ..verify import PASSED, SKIPPED
 from . import offline
 from .intent import classify
-from .loop import generate
+from .loop import ExecutionPaused, generate
 
 
 class TaskError(Exception):
     def __init__(self, status_code, detail):
         super().__init__(detail)
         self.status_code = status_code
+
+
+def can_resume(task, events):
+    if (
+        task.get("engine") != "model"
+        or task.get("intent") not in ("code", "plan")
+        or not task.get("plan")
+        or not task.get("version")
+    ):
+        return False
+    if task["status"] == "paused":
+        return True
+    # Old releases discarded the checkout at the round or batch limit. Only recover a matching approval,
+    # never a failed planning stage or a subsequent user request.
+    if task["status"] != "failed" or not events:
+        return False
+    if events[-1]["kind"] != "error" or events[-1]["text"] not in {
+        "超过 12 轮工具调用，已停止",
+        "单轮工具调用次数超限",
+    }:
+        return False
+    recent = (e for e in reversed(events) if e["kind"] in ("user", "plan"))
+    approval = next(recent, {})
+    while approval.get("kind") == "user" and approval.get("text") == f"继续执行方案 V{task['version']}":
+        approval = next(recent, {})
+    plan = next(recent, {})
+    return (
+        approval.get("kind") == "user"
+        and approval.get("text") == f"批准方案 V{task['version']}"
+        and plan.get("kind") == "plan"
+        and plan.get("version") == task["version"]
+        and plan.get("text") == task["plan"]
+    )
 
 
 class TaskRuntime:
@@ -65,6 +98,10 @@ class TaskRuntime:
                 self.store.event(task, "step", "已取消方案")
                 self.store.save(task)
             return {"id": key}
+        if action == "resume":
+            if version != task["version"] or not can_resume(task, self.store.events(key)):
+                raise TaskError(409, "当前任务或方案版本无法继续，请刷新任务")
+            return self._launch(task, "approve", f"继续执行方案 V{version}")
         if action == "follow":
             if task["status"] in ("waiting", "running") or not text.strip():
                 raise TaskError(409, "请先完成当前步骤")
@@ -109,6 +146,7 @@ class TaskRuntime:
             task["request"] += "\n补充要求：" + text
             return None
 
+        task.pop("partial_version", None)
         task.update(intent=decision.intent, request=text, plan="")
         if decision.intent == "chat":
             return decision.answer
@@ -141,7 +179,13 @@ class TaskRuntime:
                 files = await asyncio.to_thread(store.snapshot, task)
             planning = action != "approve" and task["intent"] in ("code", "plan")
             emit("step", "读取工作区 · " + str(len(files)) + " 个文件")
-            message = await self._execute(task, files, action, config, emit)
+            paused = False
+            try:
+                message = await self._execute(task, files, action, config, emit)
+            except ExecutionPaused as exc:
+                paused = True
+                message = str(exc)
+
             if planning:
                 task["plan"] = message
                 task["version"] += 1
@@ -149,17 +193,29 @@ class TaskRuntime:
                 task["status"] = "waiting"
             else:
                 if work is not None:
-                    if not work.stage():
+                    if work.stage():
+                        work.checkpoint()
+                        task.update(workspace=work.root.name, revision=work.revision)
+                        if paused:
+                            task["partial_version"] = task["version"]
+                            task["verification"] = SKIPPED
+                            message += " 已保存本段改动，尚未完成验证。"
+                    elif paused:
+                        message += " 本段没有新增改动。"
+                    elif previous.get("partial_version") != task["version"] or work.version:
                         raise ValueError("没有产生新的代码变更，请检查方案和工具记录。")
-                    work.checkpoint()
-                    task.update(workspace=work.root.name, revision=work.revision)
-                emit("answer", message)
-                task["status"] = "done"
-                if work is not None and task["verification"] != PASSED:
-                    task["status"] = "unverified" if task["verification"] == SKIPPED else "needs_fix"
+                if paused:
+                    emit("step", message)
+                    task["status"] = "paused"
+                else:
+                    task.pop("partial_version", None)
+                    emit("answer", message)
+                    task["status"] = "done"
+                    if work is not None and task["verification"] != PASSED:
+                        task["status"] = "unverified" if task["verification"] == SKIPPED else "needs_fix"
             store.save(task)
-            saved = True
-            if work is not None:
+            saved = work is not None and task.get("workspace") == work.root.name
+            if saved:
                 work.writable = False
         except asyncio.CancelledError:
             task = {**previous, "tokens": task["tokens"]}
@@ -195,7 +251,6 @@ class TaskRuntime:
                     await asyncio.to_thread(self.store.files, task["repo"]),
                     diff=await asyncio.to_thread(self.store.workspaces.diff, task),
                     model=model,
-                    window=config["context_bytes"],
                     emit=emit,
                 )
         if task["intent"] in ("code", "plan"):

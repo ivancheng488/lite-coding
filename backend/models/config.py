@@ -2,7 +2,6 @@ import os
 
 from dotenv import dotenv_values
 
-from ..agent.compaction import DEFAULT_CONTEXT_BYTES
 from .deepseek import DEEPSEEK_MODEL, DEEPSEEK_URL
 
 
@@ -15,7 +14,7 @@ def config(path):
     if url == DEEPSEEK_URL:
         key = env.get("DEEPSEEK_API_KEY") or key
         model = (model or DEEPSEEK_MODEL) if key else ""
-    window = int(env.get("LITE_CONTEXT_BYTES") or DEFAULT_CONTEXT_BYTES)
+    window = int(env.get("LITE_CONTEXT_BYTES") or 24000)
     if window <= 0:
         raise ValueError("LITE_CONTEXT_BYTES 必须为正整数")
     return {

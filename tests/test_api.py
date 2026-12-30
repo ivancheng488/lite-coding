@@ -73,6 +73,7 @@ def coding_client(tmp_path, monkeypatch):
     def respond(request):
         payload = json.loads(request.content)
         if payload["messages"][0]["content"] == ROUTER:
+            assert set(payload) == {"model", "messages"}
             state = json.loads(payload["messages"][1]["content"])
             return decision(
                 "review" if state.get("previous_intent") and not state["pending_plan"] else "code"
@@ -330,7 +331,7 @@ def test_deepseek_preset_verifies_saves_and_survives_restart(tmp_path, monkeypat
         assert calls == ["/models", "/chat/completions"]
 
 
-def test_analysis_summarizes_after_two_read_rounds(tmp_path, monkeypatch):
+def test_analysis_summarizes_after_repeated_queries(tmp_path, monkeypatch):
     monkeypatch.setenv("LITE_BASE_URL", "http://localhost:1234/v1")
     monkeypatch.setenv("LITE_MODEL", "test-coder")
     # Per-call usage from the mini-swe-agent failure. A tool-hungry model will
@@ -371,7 +372,7 @@ def test_analysis_summarizes_after_two_read_rounds(tmp_path, monkeypatch):
         data = finish(session, path)
         assert data["status"] == "done", data["events"][-1]["text"]
         assert "Runner" in data["events"][-1]["text"] and not data["diff"]
-        assert data["tokens"] == 8333 and len(prompts) == 3
+        assert data["tokens"] == sum([1526, 2511, 4296, 5706, 6108]) and len(prompts) == 5
         assert "src/core.py" in str(prompts[0]) and "httpx" in str(prompts[0])
         assert str(prompts[-1]).count("unique-observation") == 1
 
@@ -402,7 +403,7 @@ def test_analysis_and_followup_keep_tools_after_high_usage(tmp_path, monkeypatch
         assert data["status"] == "done" and data["tokens"] == 104210
         assert sent[-1]["tools"] == sent[0]["tools"]
         assert "分析核心模块" in sent[-1]["messages"][1]["content"]
-        assert sent[-1]["max_tokens"] == sent[0]["max_tokens"]
+        assert all(set(req) <= {"model", "messages", "tools"} for req in sent)
 
 
 def test_missing_model_answer_still_counts_usage(tmp_path, monkeypatch):
@@ -553,12 +554,12 @@ def test_unapproved_command_rolls_back_private_checkout(tmp_path, monkeypatch):
     assert not list((tmp_path / "workspaces").iterdir())
 
 
-def test_real_isolated_repair_and_cached_check(tmp_path, monkeypatch):
-    from backend.verify import wasi_available
+def test_docker_repair_and_cached_check(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
 
-    if not wasi_available():
-        pytest.skip("optional WASI guest missing")
-    monkeypatch.setattr("backend.verify.shutil.which", lambda name: None)
+    runner = AsyncMock(side_effect=[("测试失败", "AssertionError"), ("测试通过", "OK")])
+    monkeypatch.setattr("backend.verify.shutil.which", lambda name: "/bin/docker")
+    monkeypatch.setattr("backend.verify.execute", runner)
     run = {
         "tool_calls": [
             {"id": "test", "type": "function", "function": {"name": "run_tests", "arguments": "{}"}}
@@ -575,6 +576,7 @@ def test_real_isolated_repair_and_cached_check(tmp_path, monkeypatch):
     assert "测试通过" in requests[-1]["messages"][-1]["content"]
     assert result["status"] == "done" and "+value = 2" in result["diff"]
     assert result["tokens"] == 60
+    assert runner.await_count == 2
 
 
 @pytest.mark.parametrize("reason", ["cancel", "provider_error"])
@@ -707,3 +709,126 @@ def test_identity_then_feature_request_reaches_approval_and_edit(tmp_path, monke
         result = finish(client, path)
         assert "+    return text.strip()" in result["diff"]
         assert result["tokens"] == 20 + len(prompts) * 1800
+
+
+DSML = '\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="read">\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>'
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_analysis_retries_protocol_text_without_executing_it(tmp_path, monkeypatch, recover):
+    monkeypatch.setenv("LITE_BASE_URL", "http://localhost:1234/v1")
+    monkeypatch.setenv("LITE_MODEL", "deepseek-flash")
+    requests = []
+
+    def respond(req):
+        payload = json.loads(req.content)
+        requests.append(payload)
+        n = len(requests)
+        if n in (1, 2, 4) and (n != 4 or recover):
+            fn = {"name": "read", "arguments": json.dumps({"path": f"src/{n}.py", "line": 1})}
+            msg = {"tool_calls": [{"id": str(n), "function": fn, "type": "function"}]}
+        elif n == 3:
+            msg = {"content": DSML}
+        elif not recover:
+            msg = {"content": "正在查看文件 <||DSML||tool_calls>"}
+        else:
+            msg = {"content": "后端由入口和任务调度模块组成。"}
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", **msg}}], "usage": {"total_tokens": 10}},
+        )
+
+    with TestClient(create_app(tmp_path, transport=httpx.MockTransport(respond))) as client:
+        files = {f"src/{i}.py": f"value = {i}" for i in (1, 2, 4)}
+        repo = client.post("/api/repos", json={"name": "analysis", "files": files}).json()["id"]
+        result = finish(
+            client, start(client, "介绍项目后端实现", repo=repo, engine="model", intent="analysis")
+        )
+    assert len(requests) == (5 if recover else 4)
+    assert all(
+        {t["function"]["name"] for t in req["tools"]} == {"read", "search", "list_files"}
+        for req in requests
+    )
+    assert not any("DSML" in str(req) for req in requests) and "DSML" not in str(result["events"])
+    assert result["tokens"] == len(requests) * 10
+    assert sum(e["kind"] == "tool" for e in result["events"]) == (3 if recover else 2)
+    assert result["status"] == ("done" if recover else "failed")
+    assert result["events"][-1]["kind"] == ("answer" if recover else "error")
+    assert any(e["kind"] == "answer" for e in result["events"]) == recover
+
+
+def test_old_protocol_answer_is_displayed_as_failure_without_rewriting_history(tmp_path, client):
+    from backend.store import Store
+
+    path = start(client, "介绍项目后端实现", intent="inspect")
+    task = finish(client, path)
+    store = Store(tmp_path)
+    store.event(task, "answer", DSML)
+    detail = client.get(path).json()
+    assert detail["status"] == "failed" and detail["events"][-1]["kind"] == "error"
+    assert "DSML" not in client.get(path + "/events").text
+    assert client.get("/api/state").json()["tasks"][0]["status"] == "failed"
+    assert (
+        json.loads(
+            store.query("SELECT data FROM events WHERE task=? ORDER BY id DESC LIMIT 1", task["id"])[0][
+                0
+            ]
+        )["text"]
+        == DSML
+    )
+    store.event(task, "answer", "已正常回答")
+    assert client.get(path).json()["status"] == "done"
+
+
+@pytest.mark.parametrize("again", [False, True])
+def test_deepseek_length_retry_keeps_history_and_counts_usage(tmp_path, monkeypatch, again):
+    monkeypatch.setenv("LITE_BASE_URL", "https://api.deepseek.com")
+    monkeypatch.setenv("LITE_MODEL", "deepseek-flash")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "mock")
+    sent = []
+
+    def respond(req):
+        body = json.loads(req.content)
+        sent.append(body)
+        n = len(sent)
+        if n == 1:
+            msg = {
+                "tool_calls": [
+                    {
+                        "id": "one",
+                        "type": "function",
+                        "function": {
+                            "name": "read",
+                            "arguments": json.dumps({"path": "app.py", "line": 1}),
+                        },
+                    }
+                ]
+            }
+            reason = "tool_calls"
+        elif n == 2 or again:
+            msg = {"content": "未完成的长文本"}
+            reason = "length"
+        else:
+            msg = {"content": "分析完成"}
+            reason = "stop"
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"finish_reason": reason, "message": {"role": "assistant", **msg}}],
+                "usage": {"total_tokens": n * 100},
+            },
+        )
+
+    with TestClient(create_app(tmp_path, transport=httpx.MockTransport(respond))) as client:
+        result = finish(client, start(client, "介绍项目后端实现", engine="model", intent="analysis"))
+    assert len(sent) == 3 and result["tokens"] == 600
+    assert all(set(req) <= {"model", "messages", "tools"} for req in sent)
+    assert sent[1]["messages"][1:] == sent[2]["messages"][1:]
+    assert sent[2]["tools"] == sent[1]["tools"]
+    assert "未完成的长文本" not in str(sent[2])
+    assert sum(e["kind"] == "tool" for e in result["events"]) == 1
+    if again:
+        assert result["status"] == "failed" and "未完成的长文本" in result["events"][-1]["text"]
+        assert not any(e["kind"] == "answer" for e in result["events"])
+    else:
+        assert result["status"] == "done" and result["events"][-1]["text"] == "分析完成"
