@@ -33,8 +33,14 @@ class TaskRuntime:
         return task
 
     def start(self, *, repo, text, intent, engine):
-        if not self.store.has_repo(repo) or not text.strip():
-            raise TaskError(400, "请选择仓库并填写需求")
+        if not text.strip():
+            raise TaskError(400, "请填写需求")
+        if repo and not self.store.has_repo(repo):
+            raise TaskError(400, "找不到所选仓库")
+        if not repo and (intent != "auto" or engine != "model"):
+            raise TaskError(400, "请先选择仓库")
+        if engine == "local" and intent == "auto":
+            raise TaskError(400, "自动识别需要模型。请启用模型或选择本地操作。")
         task = {
             "id": uuid4().hex,
             "title": text[:60],
@@ -42,7 +48,7 @@ class TaskRuntime:
             "version": 0,
             "plan": "",
             "request": text,
-            "intent": classify(text) if intent == "auto" else intent,
+            "intent": intent,
             "tokens": 0,
             "engine": engine,
             "verification": "",
@@ -62,14 +68,13 @@ class TaskRuntime:
         if action == "follow":
             if task["status"] in ("waiting", "running") or not text.strip():
                 raise TaskError(409, "请先完成当前步骤")
-            task.update(request=text, intent=classify(text), plan="")
+            if task["engine"] != "model":
+                raise TaskError(400, "自然语言追问需要模型，请新建模型任务")
             return self._launch(task, "follow", text)
         if task["status"] != "waiting" or version != task["version"]:
             raise TaskError(409, "方案已更新或已执行，请刷新后重试")
-        if action == "revise":
-            if not text.strip():
-                raise TaskError(400, "请填写修改意见")
-            task["request"] += "\n补充要求：" + text
+        if action == "revise" and not text.strip():
+            raise TaskError(400, "请填写修改意见")
         return self._launch(task, action, text or f"批准方案 V{version}")
 
     def _launch(self, task, action, text):
@@ -87,16 +92,43 @@ class TaskRuntime:
         task.update(status="running", updated=time.time())
         self.store.save(task)
         self.store.event(task, "user", text)
-        self.jobs[task["id"]] = asyncio.create_task(self._run(task, action, settings.copy()))
+        self.jobs[task["id"]] = asyncio.create_task(self._run(task, action, text, settings.copy()))
         return {"id": task["id"]}
 
-    async def _run(self, task, action, config):
+    async def _route(self, task, action, text, config, emit):
+        if action == "approve" or (action == "start" and task["intent"] != "auto"):
+            return None
+        async with self.model_factory(config) as model:
+            decision = await classify(model, task, text, action, config, emit)
+
+        if action == "revise":
+            if decision.intent == "chat":
+                return decision.answer
+            if decision.intent not in ("plan", "code"):
+                return "当前方案仍在等待审批。如需处理另一项仓库任务，请新建任务。"
+            task["request"] += "\n补充要求：" + text
+            return None
+
+        task.update(intent=decision.intent, request=text, plan="")
+        if decision.intent == "chat":
+            return decision.answer
+        if not task["repo"]:
+            return "这个需求需要访问仓库。请先选择或导入仓库，再发送已保留的需求。"
+        return None
+
+    async def _run(self, task, action, text, config):
         store = self.store
         emit = partial(store.event, task)
         work = None
         previous = task.copy()
         saved = False
         try:
+            answer = await self._route(task, action, text, config, emit)
+            if answer is not None:
+                emit("answer", answer, conversation=True)
+                task["status"] = "waiting" if action == "revise" else "done"
+                store.save(task)
+                return
             if action == "approve":
                 checkout = asyncio.create_task(asyncio.to_thread(store.workspaces.checkout, task))
                 try:
@@ -131,7 +163,7 @@ class TaskRuntime:
                 work.writable = False
         except asyncio.CancelledError:
             task = {**previous, "tokens": task["tokens"]}
-            task["status"] = "cancelled"
+            task["status"] = "waiting" if action == "revise" else "cancelled"
             emit("step", "任务已取消，未保存本轮改动")
             store.save(task)
         except Exception as exc:  # noqa: BLE001 - persist a terminal state for every background job
@@ -140,7 +172,7 @@ class TaskRuntime:
                 str(exc) if type(exc) is ValueError else "执行失败，请检查模型连接、响应格式与工作区",
             )
             task = {**previous, "tokens": task["tokens"]}
-            task["status"] = "failed"
+            task["status"] = "waiting" if action == "revise" else "failed"
             store.save(task)
         finally:
             self.jobs.pop(task["id"], None)
@@ -151,9 +183,6 @@ class TaskRuntime:
                     await asyncio.to_thread(store.workspaces.retire, task["repo"], previous)
 
     async def _execute(self, task, files, action, config, emit):
-        if task["intent"] == "identity":
-            mode = "当前使用 " + task["model"] if task["engine"] == "model" else "当前为本地模式"
-            return f"我是 Lite Coding，你的编程助手。{mode}。可以查看仓库结构，也可以在模型模式下制定方案，待你批准后修改代码。"
         if task["intent"] == "sync":
             return await self._sync(task, emit)
         if task["engine"] == "model" and task["intent"] != "inspect":
@@ -166,7 +195,6 @@ class TaskRuntime:
                     await asyncio.to_thread(self.store.files, task["repo"]),
                     diff=await asyncio.to_thread(self.store.workspaces.diff, task),
                     model=model,
-                    limit=config["budget"],
                     window=config["context_bytes"],
                     emit=emit,
                 )

@@ -35,7 +35,7 @@ import { request, readFolder, type State, type Task } from './api'
 
 const md = new MarkdownIt({ html: false, linkify: false, breaks: true })
 md.disable(['image', 'link', 'autolink'])
-const data = ref<State>({ tasks: [], repos: [], model: '', budget: 0, docker: false, wasi: false })
+const data = ref<State>({ tasks: [], repos: [], model: '', docker: false, wasi: false })
 const selection = ref(''),
   engine = ref('local'),
   input = ref(''),
@@ -79,19 +79,6 @@ const statuses: Record<string, string> = {
 }
 const running = computed(() => task.value?.status === 'running')
 const waiting = computed(() => task.value?.status === 'waiting')
-const remaining = computed(() => Math.max(0, data.value.budget - (task.value?.tokens ?? 0)))
-const lowBudget = computed(
-  () =>
-    task.value?.engine === 'model' &&
-    !running.value &&
-    remaining.value <= Math.min(12000, data.value.budget / 4),
-)
-const exhausted = computed(() => lowBudget.value && !remaining.value)
-function startAgain() {
-  const prompt = input.value.trim() || task.value?.request || ''
-  reset()
-  input.value = prompt
-}
 const suggestions = [
   {
     name: '分析项目',
@@ -195,17 +182,9 @@ async function send(action = '') {
   if (busy.value) return
   const text = input.value.trim()
   if (!action && !text) return
-  if (!task.value && !repo.value) {
-    modal('repos')
-    return
-  }
-  if (
-    !task.value &&
-    !data.value.model &&
-    engine.value === 'local' &&
-    /^(修复|审查|修改|创建|新增|编写|实现)/.test(text)
-  ) {
-    modal('settings')
+  if (!action && engine.value === 'local') {
+    if (data.value.model) menu.value = 'engine'
+    else modal('settings')
     return
   }
   busy.value = true
@@ -228,8 +207,35 @@ async function send(action = '') {
     busy.value = false
   }
 }
+function selectModel() {
+  const draft = input.value
+  if (task.value?.engine === 'local') reset()
+  input.value = draft
+  engine.value = 'model'
+  menu.value = ''
+}
+async function localOperation(intent: 'inspect' | 'sync') {
+  if (busy.value || !repo.value) return
+  busy.value = true
+  menu.value = ''
+  try {
+    const result = await request<{ id: string }>('tasks', {
+      repo: repo.value.id,
+      engine: 'local',
+      intent,
+      text: intent === 'inspect' ? '查看工作区' : '同步仓库',
+    })
+    input.value = ''
+    await openTask(result.id)
+  } catch (e) {
+    fail(e)
+  } finally {
+    busy.value = false
+  }
+}
 function choose(id: string) {
-  const draft = task.value ? '' : input.value
+  const needsRepo = task.value && !task.value.repo && task.value.intent !== 'chat'
+  const draft = input.value || (needsRepo ? task.value?.request : '') || ''
   reset()
   input.value = draft
   selection.value = id
@@ -287,7 +293,7 @@ async function configure() {
       key: secret.value.trim(),
     })
     secret.value = ''
-    const draft = task.value ? '' : input.value
+    const draft = input.value
     await refresh()
     reset()
     input.value = draft
@@ -320,8 +326,11 @@ function suggest(prompt: string) {
     modal('repos')
     return
   }
-  if (!data.value.model && engine.value === 'local' && !prompt.startsWith('分析')) modal('settings')
-  else editor.value?.focus()
+  if (!data.value.model) modal('settings')
+  else {
+    selectModel()
+    editor.value?.focus()
+  }
 }
 function toggle(value: string) {
   menu.value = menu.value === value ? '' : value
@@ -402,13 +411,13 @@ onUnmounted(() => {
       <div v-if="task" ref="feed" class="feed">
         <div class="wrap">
           <div class="metadata">
-            <FolderGit2 />{{ repo?.name }} <GitBranch />{{ repo?.branch
-            }}<span v-if="task.revision" :title="`.lite/workspaces/${task.workspace}`"
-              >工作区 {{ task.revision.slice(0, 8) }}</span
-            ><span class="right"
-              >累计 {{ task.tokens.toLocaleString() }} /
-              {{ data.budget.toLocaleString() }} tokens</span
+            <template v-if="repo"
+              ><FolderGit2 />{{ repo.name }} <GitBranch />{{ repo.branch }}</template
             >
+            <template v-else><MessageSquare />对话</template>
+            <span v-if="task.revision" :title="`.lite/workspaces/${task.workspace}`"
+              >工作区 {{ task.revision.slice(0, 8) }}</span
+            ><span class="right">累计 {{ task.tokens.toLocaleString() }} tokens</span>
           </div>
           <template v-for="entry in task.events" :key="entry.id">
             <div v-if="entry.kind === 'user'" class="user">{{ entry.text }}</div>
@@ -446,11 +455,7 @@ onUnmounted(() => {
                 class="actions"
                 v-if="entry.kind === 'plan' && waiting && task.version === entry.version"
               >
-                <button
-                  class="primary"
-                  :disabled="busy || exhausted || !!input.trim()"
-                  @click="send('approve')"
-                >
+                <button class="primary" :disabled="busy || !!input.trim()" @click="send('approve')">
                   <Check />批准并执行
                 </button>
                 <button class="outline" @click="editor?.focus()">修改方案</button>
@@ -458,12 +463,6 @@ onUnmounted(() => {
               </div>
             </article>
           </template>
-          <div v-if="lowBudget" class="info">
-            本任务累计已用 {{ task.tokens.toLocaleString() }} tokens，剩余
-            {{ remaining.toLocaleString() }} tokens，可能不足以完成开发。
-            新任务从同一仓库的导入版本开始，保留需求，原任务的记录和改动留在这里。
-            <button class="outline review" @click="startAgain"><RotateCw />带着需求新建任务</button>
-          </div>
           <div class="step" v-if="running"><LoaderCircle class="spin" />执行中…</div>
           <div
             v-if="task.status === 'needs_fix' || task.status === 'unverified'"
@@ -500,15 +499,15 @@ onUnmounted(() => {
               ref="editor"
               v-model="input"
               maxlength="5000"
-              :disabled="running || exhausted"
+              :disabled="running"
               :placeholder="
-                exhausted
-                  ? '当前任务预算已用完，请新建任务'
-                  : waiting
-                    ? '输入修改意见，生成新版方案…'
-                    : task
-                      ? '继续提问或描述下一步需求…'
-                      : '描述你的开发需求，或询问关于代码库的问题…'
+                waiting
+                  ? '输入修改意见，生成新版方案…'
+                  : task
+                    ? '继续提问或描述下一步需求…'
+                    : engine === 'local'
+                      ? '在仓库菜单查看或同步，输入自然语言请先选择模型…'
+                      : '直接提问，或选择仓库后描述开发需求…'
               "
               @keydown.enter.exact="
                 (e) => {
@@ -523,17 +522,26 @@ onUnmounted(() => {
               <div class="picker">
                 <button
                   class="repo"
-                  :disabled="!!task"
+                  :disabled="running || waiting"
                   @click="data.repos.length ? toggle('repo') : modal('repos')"
                 >
                   <FolderGit2 /><span class="ellipsis">{{
                     repo?.name || (data.repos.length ? '选择仓库' : '导入仓库')
                   }}</span
-                  ><ChevronDown v-if="!task && data.repos.length" class="mini" />
+                  ><ChevronDown v-if="!running && !waiting && data.repos.length" class="mini" />
                 </button>
                 <div class="popup" v-if="menu === 'repo'">
+                  <template v-if="repo">
+                    <small>在新任务中操作</small>
+                    <button :disabled="busy || !!input.trim()" @click="localOperation('inspect')">
+                      <FolderGit2 />查看工作区
+                    </button>
+                    <button :disabled="busy || !!input.trim()" @click="localOperation('sync')">
+                      <RotateCw />同步仓库
+                    </button>
+                  </template>
                   <small>选择仓库</small>
-                  <button v-for="r in data.repos" :key="r.id" @click="selection=r.id;menu=''">
+                  <button v-for="r in data.repos" :key="r.id" @click="choose(r.id)">
                     <FolderGit2 /><span class="ellipsis">{{ r.name }}</span
                     ><Check v-if="selection === r.id" class="right" />
                   </button>
@@ -542,7 +550,7 @@ onUnmounted(() => {
               </div>
               <span v-if="repo" class="branch"><GitBranch />{{ repo.branch }}</span>
               <div class="picker right">
-                <button :disabled="!!task" @click="toggle('engine')">
+                <button :disabled="!!task && task.engine !== 'local'" @click="toggle('engine')">
                   <Cpu /><span class="ellipsis">{{
                     engine === 'local' ? '本地模式' : task?.model || data.model
                   }}</span
@@ -553,7 +561,7 @@ onUnmounted(() => {
                   <button @click="engine='local';menu=''">
                     <Box />本地模式<Check v-if="engine === 'local'" class="right" />
                   </button>
-                  <button v-if="data.model" @click="engine='model';menu=''">
+                  <button v-if="data.model" @click="selectModel">
                     <Cpu /><span class="ellipsis">{{ data.model }}</span
                     ><Check v-if="engine === 'model'" class="right" />
                   </button>
@@ -566,7 +574,7 @@ onUnmounted(() => {
               <button
                 v-else
                 class="send"
-                :disabled="busy || exhausted || !input.trim()"
+                :disabled="busy || !input.trim()"
                 :aria-label="waiting ? '提交修改意见' : '发送任务'"
                 @click="send()"
               >
@@ -690,18 +698,15 @@ onUnmounted(() => {
             rel="noreferrer"
             >获取 DeepSeek API Key <ArrowUpRight
           /></a>
-          <p>
-            当前使用 {{ data.model || '本地模式' }} · 任务预算
-            {{ data.budget.toLocaleString() }} tokens
-          </p>
+          <p>当前使用 {{ data.model || '本地模式' }}</p>
         </template>
         <template v-if="dialog === 'guide'">
           <h2>使用指南</h2>
-          <h3>01　导入仓库</h3>
+          <h3>01　提问或操作仓库</h3>
           <p>
             在「我的仓库」中选择本地文件夹，或粘贴仓库 HTTPS
-            地址。使用本地模式查看仓库概览，或选择模型分析和修改代码。按 Enter 发送，Shift + Enter
-            换行。
+            地址。模型可直接对话并判断是否需要访问仓库。本地模式可在输入框的仓库菜单中查看工作区或同步仓库。按
+            Enter 发送，Shift + Enter 换行。
           </p>
           <h3>02　确认实施方案</h3>
           <p>

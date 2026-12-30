@@ -6,10 +6,10 @@ import json
 
 from ..models.base import ChatModel
 from ..tools.registry import ToolRegistry
-from .budget import fits_repair, record_usage, remaining_tokens, request_payload
 from .checks import Checks
 from .compaction import DEFAULT_CONTEXT_BYTES, OMITTED
 from .context import AnalysisEvidence, initial_context
+from .payload import fits_repair, record_usage, request_payload
 
 MAX_ROUNDS = 12
 MAX_CALLS_PER_ROUND = 12
@@ -23,7 +23,6 @@ async def generate(
     base,
     *,
     model: ChatModel,
-    limit,
     emit,
     diff="",
     window=DEFAULT_CONTEXT_BYTES,
@@ -41,13 +40,11 @@ async def generate(
     )
 
     for step in range(MAX_ROUNDS):
-        remaining = remaining_tokens(task, limit)
         emit("step", f"请求 {model.name} · 第 {step + 1} 轮")
         payload = request_payload(
             context,
             turns,
             tools.schemas,
-            remaining,
             analysis=analysis,
             window=window,
             emit=emit,
@@ -56,7 +53,7 @@ async def generate(
         )
 
         reply = await model.complete(**payload)
-        record_usage(task, reply.usage, limit, emit)
+        record_usage(task, reply.usage, emit)
         if reply.truncated:
             raise ValueError("模型输出被截断，请缩小任务范围")
         calls = reply.message.get("tool_calls") or []
@@ -64,9 +61,7 @@ async def generate(
             if not reply.message.get("content"):
                 raise ValueError("模型未返回内容")
             if checks and files.version:
-                can_retry = step + 1 < MAX_ROUNDS and fits_repair(
-                    context, tools.schemas, limit - task["tokens"], window
-                )
+                can_retry = step + 1 < MAX_ROUNDS and fits_repair(context, tools.schemas, window)
                 feedback = await checks.feedback(task, can_retry=can_retry)
                 if feedback:
                     turns.append([reply.message, {"role": "user", "content": feedback}])

@@ -135,9 +135,7 @@ class Context:
             return before
         room = available - size(self.messages("", []))
         if room < 0 or (turns and room < 256):
-            raise ValueError(
-                "上下文或剩余 Token 预算不足，无法完整保留当前请求和方案，请缩短需求或方案。"
-            )
+            raise ValueError("单次上下文窗口不足，无法完整保留当前请求和方案，请缩短需求或方案。")
 
         recent = []
         # Leave space for the diff, previous decisions and older tool evidence.

@@ -23,5 +23,4 @@ def config(path):
         "model": model,
         "key": key,
         "url": url,
-        "budget": int(env.get("LITE_TOKEN_BUDGET") or 60000),
     }

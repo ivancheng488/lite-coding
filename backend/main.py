@@ -38,7 +38,7 @@ class Repo(BaseModel):
 class NewTask(BaseModel):
     engine: Literal["model", "local"] = "local"
     intent: Literal["auto", "analysis", "code", "qa", "review", "plan", "inspect", "sync"] = "auto"
-    repo: str
+    repo: str = ""
     text: str = Field(min_length=1, max_length=5000)
 
 
@@ -130,7 +130,6 @@ def create_app(root=Path(".lite"), transport=None):
             "repos": store.repos(),
             "tasks": store.tasks(),
             "model": settings["model"] if settings["url"] else "",
-            "budget": settings["budget"],
             "docker": bool(shutil.which("docker")),
             "wasi": wasi_available(),
         }

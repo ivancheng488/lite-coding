@@ -5,6 +5,7 @@ export type Task = Summary & {
   events: Trace[]
   version: number
   diff: string
+  intent: string
   request: string
   tokens: number
   engine: string
@@ -17,7 +18,6 @@ export type State = {
   repos: Repo[]
   tasks: Summary[]
   model: string
-  budget: number
   docker: boolean
   wasi: boolean
 }

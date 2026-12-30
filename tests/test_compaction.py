@@ -6,10 +6,10 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.agent.budget import FRAMING, request_payload
 from backend.agent.compaction import Context, excerpt, size, text_size
 from backend.agent.context import initial_context
 from backend.agent.loop import generate
+from backend.agent.payload import MAX_OUTPUT, request_payload
 from backend.main import create_app
 from backend.models.base import Reply
 
@@ -111,32 +111,50 @@ def test_long_followup_keeps_goal_recent_decisions_and_review_isolation():
     assert "FIRST goal" not in str(review) and "LAST decision" not in str(review)
 
 
-def test_json_escaping_and_analysis_reserve():
+def test_json_escaping_and_analysis_summary():
     data = '中文😀\t"\n\\\x00' * 200
     for space in (0, 15, 44, 100, 500):
         part = excerpt(data, space)
         assert text_size(part) <= space and "\ufffd" not in part
     context = Context("system", "请分析当前项目", ["\n" + data * 10])
     payload = request_payload(
-        context, [batch(0, ["关键证据"])], [], 4200, analysis=True, window=24000, emit=ignore
+        context,
+        [batch(0, ["关键证据"]), batch(1, ["补充证据"])],
+        [],
+        analysis=True,
+        window=4200,
+        emit=ignore,
     )
     assert "tools" not in payload
     assert "关键证据" in payload["messages"][1]["content"]
     assert "请分析当前项目" in payload["messages"][1]["content"]
-    assert size(payload["messages"]) + FRAMING + payload["max_tokens"] <= 4200
+    assert size(payload["messages"]) <= 4200
+    assert payload["max_tokens"] == MAX_OUTPUT
 
 
-def test_insufficient_budget_stops_before_model_call():
+@pytest.mark.parametrize("usage", [{}, None, {"total_tokens": None}, {"prompt_tokens": "unknown"}])
+def test_unreported_usage_does_not_block_answers(usage):
     class Model:
         name = "stub"
 
         async def complete(self, **kwargs):
-            pytest.fail("must not send an unaffordable prompt")
+            return Reply({"content": "done"}, usage)
 
-    task = {"intent": "qa", "request": "hello", "tokens": 9990}
-    with pytest.raises(ValueError, match="预算"):
-        asyncio.run(generate(task, {}, "start", [], {}, model=Model(), limit=10000, emit=ignore))
-    assert task["tokens"] == 9990
+    task = {"intent": "qa", "request": "hello", "tokens": 100000}
+    events = []
+    result = asyncio.run(
+        generate(
+            task,
+            {},
+            "start",
+            [],
+            {},
+            model=Model(),
+            emit=lambda kind, text, **kw: events.append((kind, text)),
+        )
+    )
+    assert result == "done" and task["tokens"] == 100000
+    assert ("usage", "服务未报告用量") in events
 
 
 def test_long_agent_run_is_bounded_and_counts_only_provider_usage():
@@ -150,7 +168,7 @@ def test_long_agent_run_is_bounded_and_counts_only_provider_usage():
             idx = len(calls)
             assert_pairs(messages)
             assert size(messages) + size(tools) <= 7000
-            assert size(messages) + size(tools) + FRAMING + max_tokens <= 60000 - idx * 1000
+            assert max_tokens == MAX_OUTPUT
             calls.append(messages)
             msg = (
                 batch(idx, [""], "thought" * 24)[0]
@@ -169,7 +187,6 @@ def test_long_agent_run_is_bounded_and_counts_only_provider_usage():
             [],
             files.copy(),
             model=Model(),
-            limit=60000,
             window=7000,
             emit=lambda kind, text, **kw: events.append((kind, kw)),
         )
@@ -226,24 +243,21 @@ def test_mandatory_plan_never_silently_truncated():
     task = {"intent": "code", "request": "保持兼容", "plan": "大段用户批准的方案" * 500}
     ctx = initial_context(task, {}, "approve", [], "", ignore)
     with pytest.raises(ValueError, match="完整请求"):
-        request_payload(ctx, [], [], 60000, analysis=False, window=4000, emit=ignore)
+        request_payload(ctx, [], [], analysis=False, window=4000, emit=ignore)
 
 
-@pytest.mark.parametrize("spent", [57287, 58094])
-def test_low_budget_planning_does_not_enter_an_unaffordable_tool_loop(spent):
+@pytest.mark.parametrize("spent", [0, 58094, 60000, 1000000])
+def test_planning_keeps_tools_and_output_capacity_regardless_of_usage(spent):
     class Model:
         name = "scripted"
 
         async def complete(self, *, messages, max_tokens, tools=None):
-            assert not tools
+            assert tools
             assert "需要支持删除任务功能" in messages[1]["content"]
-            assert size(messages) + max_tokens + FRAMING <= 60000 - spent
+            assert max_tokens == MAX_OUTPUT
             return Reply({"content": "方案"}, {"total_tokens": 807})
 
     files = {f"backend/module_{n}.py": "" for n in range(49)}
     task = {"intent": "code", "request": "需要支持删除任务功能", "tokens": spent}
-    assert (
-        asyncio.run(generate(task, files, "follow", [], files, model=Model(), limit=60000, emit=ignore))
-        == "方案"
-    )
+    assert asyncio.run(generate(task, files, "follow", [], files, model=Model(), emit=ignore)) == "方案"
     assert task["tokens"] == spent + 807

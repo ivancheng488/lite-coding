@@ -4,6 +4,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from backend.agent.intent import ROUTER
 from backend.main import create_app
 
 
@@ -14,6 +15,13 @@ def client(tmp_path):
 
 
 SOURCE = {"app.py": "def normalize(text):\n    return text\n"}
+
+
+def decision(intent, answer="", usage=10):
+    message = {"role": "assistant", "content": json.dumps({"intent": intent, "answer": answer})}
+    return httpx.Response(
+        200, json={"choices": [{"message": message}], "usage": {"total_tokens": usage}}
+    )
 
 
 def start(client, text="修复首尾空格处理", *, repo=None, **extra):
@@ -64,6 +72,11 @@ def coding_client(tmp_path, monkeypatch):
 
     def respond(request):
         payload = json.loads(request.content)
+        if payload["messages"][0]["content"] == ROUTER:
+            state = json.loads(payload["messages"][1]["content"])
+            return decision(
+                "review" if state.get("previous_intent") and not state["pending_plan"] else "code"
+            )
         tools = {t["function"]["name"] for t in payload["tools"]}
         messages = payload["messages"]
         if messages[-1]["role"] == "tool":
@@ -116,7 +129,7 @@ def test_import_and_analyze_snapshot(client):
     key = client.post("/api/repos", json={"name": "sample", "files": {"app.py": "print(123)"}}).json()[
         "id"
     ]
-    path = start(client, "分析项目结构", repo=key)
+    path = start(client, "分析项目结构", repo=key, intent="analysis")
     result = finish(client, path)
     assert "app.py" in result["events"][-1]["text"]
     assert result["diff"] == ""
@@ -130,7 +143,7 @@ def test_model_can_edit_after_approval_and_review_changes(coding_client):
     assert finish(client, path)["status"] == "waiting"
     assert client.post(path, json={"action": "approve", "version": 1}).is_success
     data = finish(client, path)
-    assert data["tokens"] == 270
+    assert data["tokens"] == 280
     assert data["verification"] == "未运行" and data["status"] == "unverified"
     assert "+    return text.strip()" in data["diff"]
     assert client.post(path, json={"action": "follow", "version": 1, "text": "审查代码"}).is_success
@@ -140,7 +153,7 @@ def test_model_can_edit_after_approval_and_review_changes(coding_client):
 
 
 def test_local_mode_does_not_edit_imported_files(client):
-    result = finish(client, start(client))
+    result = finish(client, start(client, intent="code"))
     assert result["status"] == "failed"
     assert "模型" in result["events"][-1]["text"]
     assert not result["diff"]
@@ -172,13 +185,12 @@ def test_export_is_applicable_by_git(coding_client, tmp_path):
     subprocess.run(["git", "apply", "--check", "-"], cwd=tmp_path, input=patch, check=True)
 
 
-@pytest.mark.parametrize("failure", ["permission", "budget", "cancel"])
+@pytest.mark.parametrize("failure", ["permission", "cancel"])
 def test_failed_or_cancelled_runs_cannot_change_a_snapshot(tmp_path, monkeypatch, failure):
     import asyncio
 
     monkeypatch.setenv("LITE_MODEL", "test-coder")
     monkeypatch.setenv("LITE_BASE_URL", "http://localhost:1234/v1")
-    monkeypatch.setenv("LITE_TOKEN_BUDGET", "5000")
 
     async def respond(request):
         if failure == "cancel":
@@ -200,23 +212,23 @@ def test_failed_or_cancelled_runs_cannot_change_a_snapshot(tmp_path, monkeypatch
             200,
             json={
                 "choices": [{"message": msg}],
-                "usage": {"total_tokens": 5001 if failure == "budget" else 25},
+                "usage": {"total_tokens": 25},
             },
         )
 
     with TestClient(create_app(tmp_path, transport=httpx.MockTransport(respond))) as session:
-        path = start(session, "审查项目", engine="model")
+        path = start(session, "审查项目", engine="model", intent="review")
         if failure == "cancel":
             session.post(path, json={"action": "cancel", "version": 0})
         result = finish(session, path)
         assert not result["diff"]
         assert result["status"] == ("cancelled" if failure == "cancel" else "failed")
-        expected = {"permission": "越权", "budget": "预算", "cancel": "取消"}
+        expected = {"permission": "越权", "cancel": "取消"}
         assert expected[failure] in result["events"][-1]["text"]
 
 
 def test_sync_requires_a_remote_source(client):
-    data = finish(client, start(client, "同步仓库"))
+    data = finish(client, start(client, "同步仓库", intent="sync"))
     assert data["status"] == "failed" and "远程" in data["events"][-1]["text"]
 
 
@@ -250,7 +262,7 @@ def test_reviewer_must_cite_existing_lines(tmp_path, monkeypatch):
         )
 
     with TestClient(create_app(tmp_path, transport=httpx.MockTransport(respond))) as session:
-        result = finish(session, start(session, "审查代码", engine="model"))
+        result = finish(session, start(session, "审查代码", engine="model", intent="review"))
         assert result["status"] == "done"
         findings = [e["finding"] for e in result["events"] if e["kind"] == "finding"]
         assert [f["line"] for f in findings] == [2]
@@ -270,7 +282,7 @@ def test_a_model_summary_does_not_prove_a_change(tmp_path, monkeypatch):
         )
 
     with TestClient(create_app(tmp_path, transport=httpx.MockTransport(respond))) as session:
-        path = start(session, engine="model")
+        path = start(session, engine="model", intent="code")
         finish(session, path)
         session.post(path, json={"action": "approve", "version": 1})
         result = finish(session, path)
@@ -313,15 +325,14 @@ def test_deepseek_preset_verifies_saves_and_survives_restart(tmp_path, monkeypat
         state = session.get("/api/state")
         assert state.json()["model"] == "deepseek-flash"
         assert test_key not in state.text
-        result = finish(session, start(session, "分析结构", engine="model"))
+        result = finish(session, start(session, "分析结构", engine="model", intent="analysis"))
         assert result["status"] == "done" and test_key not in str(result)
         assert calls == ["/models", "/chat/completions"]
 
 
-def test_analysis_finishes_before_repeated_exploration_exhausts_budget(tmp_path, monkeypatch):
+def test_analysis_summarizes_after_two_read_rounds(tmp_path, monkeypatch):
     monkeypatch.setenv("LITE_BASE_URL", "http://localhost:1234/v1")
     monkeypatch.setenv("LITE_MODEL", "test-coder")
-    monkeypatch.setenv("LITE_TOKEN_BUDGET", "60000")
     # Per-call usage from the mini-swe-agent failure. A tool-hungry model will
     # keep reading whenever tools are offered, including after it has enough data.
     usage = iter([1526, 2511, 4296, 5706, 6108, 7167, 6516, 6894, 5455, 7201, 7714])
@@ -350,7 +361,13 @@ def test_analysis_finishes_before_repeated_exploration_exhausts_budget(tmp_path,
     )
     with TestClient(create_app(tmp_path, transport=httpx.MockTransport(respond))) as session:
         repo = session.post("/api/repos", json={"name": "sample", "files": files}).json()["id"]
-        path = start(session, "分析这个项目的目录结构、技术栈和核心模块", repo=repo, engine="model")
+        path = start(
+            session,
+            "分析这个项目的目录结构、技术栈和核心模块",
+            repo=repo,
+            engine="model",
+            intent="analysis",
+        )
         data = finish(session, path)
         assert data["status"] == "done", data["events"][-1]["text"]
         assert "Runner" in data["events"][-1]["text"] and not data["diff"]
@@ -359,30 +376,33 @@ def test_analysis_finishes_before_repeated_exploration_exhausts_budget(tmp_path,
         assert str(prompts[-1]).count("unique-observation") == 1
 
 
-def test_analysis_with_little_budget_left_reserves_space_for_input_and_answer(tmp_path, monkeypatch):
+def test_analysis_and_followup_keep_tools_after_high_usage(tmp_path, monkeypatch):
     monkeypatch.setenv("LITE_BASE_URL", "http://localhost:1234/v1")
     monkeypatch.setenv("LITE_MODEL", "test-coder")
-    monkeypatch.setenv("LITE_TOKEN_BUDGET", "60000")
+    # A stale setting in an existing installation must have no effect.
+    monkeypatch.setenv("LITE_TOKEN_BUDGET", "1")
     sent = []
 
     def respond(req):
+        if json.loads(req.content)["messages"][0]["content"] == ROUTER:
+            return decision("analysis")
         sent.append(json.loads(req.content))
-        used = 53380 if len(sent) == 1 else 4200
+        used = 100000 if len(sent) == 1 else 4200
         return httpx.Response(
             200,
             json={"choices": [{"message": {"content": "分析完成"}}], "usage": {"total_tokens": used}},
         )
 
     with TestClient(create_app(tmp_path, transport=httpx.MockTransport(respond))) as session:
-        path = start(session, "分析项目", engine="model")
+        assert "budget" not in session.get("/api/state").json()
+        path = start(session, "分析项目", engine="model", intent="analysis")
         assert finish(session, path)["status"] == "done"
         session.post(path, json={"action": "follow", "text": "分析核心模块", "version": 0})
         data = finish(session, path)
-        assert data["status"] == "done" and data["tokens"] == 57580
-        assert not sent[-1].get("tools")
+        assert data["status"] == "done" and data["tokens"] == 104210
+        assert sent[-1]["tools"] == sent[0]["tools"]
         assert "分析核心模块" in sent[-1]["messages"][1]["content"]
-        size = sum(len(m["content"].encode()) for m in sent[-1]["messages"])
-        assert size + sent[-1]["max_tokens"] < 6620
+        assert sent[-1]["max_tokens"] == sent[0]["max_tokens"]
 
 
 def test_missing_model_answer_still_counts_usage(tmp_path, monkeypatch):
@@ -393,7 +413,7 @@ def test_missing_model_answer_still_counts_usage(tmp_path, monkeypatch):
         return httpx.Response(200, json={"choices": [], "usage": {"total_tokens": 73}})
 
     with TestClient(create_app(tmp_path, transport=httpx.MockTransport(respond))) as session:
-        result = finish(session, start(session, "解释 normalize 函数", engine="model"))
+        result = finish(session, start(session, "解释 normalize 函数", engine="model", intent="qa"))
         assert result["status"] == "failed"
         assert result["tokens"] == 73
         assert result["events"][-1]["kind"] == "error"
@@ -401,7 +421,7 @@ def test_missing_model_answer_still_counts_usage(tmp_path, monkeypatch):
 
 
 def test_reconnect_only_replays_events_after_cursor(client):
-    path = start(client, "查看工作区")
+    path = start(client, "查看工作区", intent="inspect")
     events = finish(client, path)["events"]
     cursor = events[0]["id"]
     stream = client.get(path + "/events", params={"after": cursor})
@@ -415,7 +435,7 @@ def test_import_many_small_files_and_reject_empty_snapshot(client):
     files = {f"src/file_{i}.py": "pass\n" for i in range(1501)}
     response = client.post("/api/repos", json={"name": "many-files", "files": files})
     assert response.is_success, response.text
-    task = finish(client, start(client, "查看工作区", repo=response.json()["id"]))
+    task = finish(client, start(client, "查看工作区", repo=response.json()["id"], intent="inspect"))
     assert "1501 个文本文件" in task["events"][-1]["text"]
     assert client.post("/api/repos", json={"name": "empty", "files": {}}).status_code == 400
 
@@ -475,7 +495,6 @@ def edit_value(before, after):
 def run_repair(tmp_path, monkeypatch, messages, *, usage=10):
     monkeypatch.setenv("LITE_MODEL", "test-coder")
     monkeypatch.setenv("LITE_BASE_URL", "http://localhost:1234/v1")
-    monkeypatch.setenv("LITE_TOKEN_BUDGET", "60000")
     requests = []
     replies = iter([{"content": "修复变量值"}, *messages])
 
@@ -503,7 +522,7 @@ class Tests(unittest.TestCase):
 """,
         }
         repo = session.post("/api/repos", json={"name": "repair", "files": files}).json()["id"]
-        path = start(session, "修复变量值", repo=repo, engine="model")
+        path = start(session, "修复变量值", repo=repo, engine="model", intent="code")
         assert finish(session, path)["status"] == "waiting"
         session.post(path, json={"action": "approve", "version": 1}).raise_for_status()
         result = finish(session, path)
@@ -558,14 +577,13 @@ def test_real_isolated_repair_and_cached_check(tmp_path, monkeypatch):
     assert result["tokens"] == 60
 
 
-@pytest.mark.parametrize("reason", ["cancel", "budget"])
+@pytest.mark.parametrize("reason", ["cancel", "provider_error"])
 def test_interrupted_second_approval_preserves_checkpoint(tmp_path, monkeypatch, reason):
     import asyncio
     import threading
 
     monkeypatch.setenv("LITE_MODEL", "test-coder")
     monkeypatch.setenv("LITE_BASE_URL", "http://localhost:1234/v1")
-    monkeypatch.setenv("LITE_TOKEN_BUDGET", "6000")
     after_edit = threading.Event()
     replies = iter(
         [
@@ -579,14 +597,15 @@ def test_interrupted_second_approval_preserves_checkpoint(tmp_path, monkeypatch,
     )
 
     async def respond(request):
+        if json.loads(request.content)["messages"][0]["content"] == ROUTER:
+            return decision("code")
         msg = next(replies)
         tokens = 10
         if msg is None:
             after_edit.set()
             if reason == "cancel":
                 await asyncio.sleep(15)
-            tokens = 5951  # Five prior calls used 50 tokens. Exceed the limit by one.
-            msg = {"content": "完成"}
+            return httpx.Response(500)
         return httpx.Response(
             200,
             json={
@@ -599,7 +618,7 @@ def test_interrupted_second_approval_preserves_checkpoint(tmp_path, monkeypatch,
         repo = session.post(
             "/api/repos", json={"name": "app", "files": {"module.py": "value = 0\n"}}
         ).json()["id"]
-        path = start(session, "修改变量", repo=repo, engine="model")
+        path = start(session, "修改变量", repo=repo, engine="model", intent="code")
         finish(session, path)
         session.post(path, json={"action": "approve", "version": 1}).raise_for_status()
         first = finish(session, path)
@@ -619,27 +638,35 @@ def test_interrupted_second_approval_preserves_checkpoint(tmp_path, monkeypatch,
     assert [p.name for p in (tmp_path / "workspaces").iterdir()] == [first["workspace"]]
 
 
-def test_repair_budget_preflight_keeps_last_failed_diff(tmp_path, monkeypatch):
+def test_repair_continues_and_publishes_changes_after_high_usage(tmp_path, monkeypatch):
     from unittest.mock import AsyncMock
 
-    monkeypatch.setattr(
-        "backend.agent.checks.verify", AsyncMock(return_value=("测试失败", "AssertionError"))
-    )
+    verify = AsyncMock(side_effect=[("测试失败", "AssertionError"), ("测试通过", "ok")])
+    monkeypatch.setattr("backend.agent.checks.verify", verify)
     data, requests = run_repair(
-        tmp_path, monkeypatch, [edit_value(0, 1), {"content": "完成一次修改"}], usage=19900
+        tmp_path,
+        monkeypatch,
+        [edit_value(0, 1), {"content": "完成一次修改"}, edit_value(1, 2), {"content": "修复完成"}],
+        usage=35000,
     )
-    assert len(requests) == 3 and data["tokens"] == 59700
-    assert data["status"] == "needs_fix" and "+value = 1" in data["diff"]
+    assert len(requests) == 5 and data["tokens"] == 175000
+    assert verify.await_count == 2 and "AssertionError" in requests[3]["messages"][-1]["content"]
+    assert data["status"] == "done" and "+value = 2" in data["diff"]
 
 
 def test_identity_then_feature_request_reaches_approval_and_edit(tmp_path, monkeypatch):
     monkeypatch.setenv("LITE_MODEL", "test-coder")
     monkeypatch.setenv("LITE_BASE_URL", "http://localhost:1234/v1")
-    monkeypatch.setenv("LITE_TOKEN_BUDGET", "60000")
     prompts = []
 
     def respond(request):
         body = json.loads(request.content)
+        if body["messages"][0]["content"] == ROUTER:
+            assert "tools" not in body
+            state = json.loads(body["messages"][1]["content"])
+            if "previous_intent" not in state:
+                return decision("chat", "我是 Lite Coding")
+            return decision("code")
         prompts.append(body)
         tools = {tool["function"]["name"] for tool in body.get("tools", [])}
         if "edit" in tools and body["messages"][-1]["role"] == "tool":
@@ -666,7 +693,7 @@ def test_identity_then_feature_request_reaches_approval_and_edit(tmp_path, monke
     with TestClient(create_app(tmp_path, transport=httpx.MockTransport(respond))) as client:
         path = start(client, "你是谁", engine="model")
         intro = finish(client, path)
-        assert intro["status"] == "done" and intro["tokens"] == 0 and not prompts
+        assert intro["status"] == "done" and intro["tokens"] == 10 and not prompts
         assert "Lite Coding" in intro["events"][-1]["text"]
         client.post(
             path, json={"action": "follow", "text": "需要支持删除任务功能", "version": 0}
@@ -679,4 +706,4 @@ def test_identity_then_feature_request_reaches_approval_and_edit(tmp_path, monke
         client.post(path, json={"action": "approve", "version": 1}).raise_for_status()
         result = finish(client, path)
         assert "+    return text.strip()" in result["diff"]
-        assert result["tokens"] == len(prompts) * 1800
+        assert result["tokens"] == 20 + len(prompts) * 1800

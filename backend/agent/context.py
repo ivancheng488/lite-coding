@@ -13,8 +13,15 @@ def history_digest(history, request, plan):
     lines = []
     seen = {request, plan, ""}
     labels = {"user": "需求", "answer": "答复", "plan": "先前方案", "finding": "审查"}
+    skip_chat = False
     for event in reversed(history):
         kind = event["kind"]
+        if event.get("conversation"):
+            skip_chat = True
+        if skip_chat:
+            if kind == "user":
+                skip_chat = False
+            continue
         text = event["text"]
         if kind == "test":
             text = "验证 " + event.get("status", "") + " " + excerpt(text, 480)

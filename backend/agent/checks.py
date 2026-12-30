@@ -64,7 +64,7 @@ class Checks:
         ):
             return None
         if not can_retry:
-            self.emit("step", "剩余预算或轮次不足以继续修复，保留当前变更供检查")
+            self.emit("step", "单次上下文窗口或剩余轮次不足以继续修复，保留当前变更供检查")
             return None
         self.repairs += 1
         self.last_failure = self.files.version
